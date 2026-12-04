@@ -167,6 +167,20 @@ not stored by curl over plain http: probe over HTTPS before calling a 419 a find
 
 ## 5. "Like a path that doesn't exist"
 
+**A 404 protects nothing by itself.** It only hides that something exists; the real protection is the check behind
+it (auth, policy, gate). Use 404 where existence must not leak (other tenants' records, switched-off modules,
+developer tools), but never instead of authorisation — and if you promise "indistinguishable", every difference
+below is a leak.
+
+**The unknown-path answer depends on the fallback (starter 0.1.5, laravel/rust#96):** the web fallback is registered
+`.without_middleware::<PreventRequestForgery>()`. Before, a POST to an unknown URL got 419 "Page Expired" instead of
+404 — a hidden route that runs CSRF answers 419 where an unknown path answers 404 (seen: `DELETE`/`POST` on hidden
+tool routes → 419, unknown path → 404). Apps scaffolded before 0.1.5 must add this to their fallback.
+
+**The debug error page names the route (#6508):** the router picks the route before the `web` middleware runs; with
+`APP_DEBUG=true` a 500 (panic in the gate, session store down) shows `Handler <crate>::…` and `URI /internal/path`,
+an unknown path shows `/{fallback}`. Never run `APP_DEBUG=true` where strangers can reach it.
+
 A route that should answer rejected callers exactly like an unknown path is hard to get right (#6409, #6413, #6508):
 - Route middleware runs **after** the `web` group: `StartSession` already set `XSRF-TOKEN`/session cookies, CSRF
   already answered 419 to a POST. An `abort!(404)` there differs in headers.
@@ -179,6 +193,13 @@ A route that should answer rejected callers exactly like an unknown path is hard
 that answers itself (CSRF, throttle). Compare status, header names (minus `date`/`x-request-id`) **and** body bytes
 against `/nothing`, with the same method, headers, cookies, cross-site included, with and without a fallback, with
 `APP_DEBUG` on and off, and once over the wire through a proxy.
+
+### 5.1 Reads that write
+
+`feature::all()` stores a default for every flag that has none yet (#6512, corrected) — a guest's `GET` then writes to
+the `features` table and decides package switches nobody turned on. Writes on anonymous `GET` are a trap for
+caches, read replicas and anyone who assumes `GET` is safe. Keep it off guest paths
+(`laravel-rust-performance` §2.1).
 
 ## 6. What ends up in logs
 
@@ -225,6 +246,8 @@ header fails for the wrong reason.
 - [ ] Password consequences live in actions, not field listeners.
 - [ ] Ending sessions checks the session driver.
 - [ ] No access decision on `host()`/`ip()` fallbacks.
-- [ ] "Hidden" routes compared byte-for-byte with a real unknown path, debug on and off.
+- [ ] "Hidden" routes compared byte-for-byte with a real unknown path, debug on and off; fallback without CSRF.
+- [ ] 404 never stands in for an authorisation check; `APP_DEBUG` off wherever strangers reach the app.
+- [ ] No `feature::all()` (or other writes) on guest `GET`s.
 - [ ] No addresses, mail bodies or response bodies in collected logs.
 - [ ] Account-changing tools refuse the caller's own password/e-mail; policy before validation.

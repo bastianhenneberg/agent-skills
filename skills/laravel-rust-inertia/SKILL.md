@@ -94,8 +94,9 @@ Pass finished breadcrumb text through `Page.layout = (props) => ({ breadcrumbs: 
 
 ### 2.7 Per-request values: compute once
 
-Shared props run on every request. Load app-wide flags with one `feature::all()` and cache per-request values with
-`#[laravel::once]` (see `laravel-rust-performance`).
+Shared props run on every request, guests included. Cache per-request values with `#[laravel::once]`. Don't call
+`feature::all()` there: it writes every flag's default on the first (anonymous) request
+(`laravel-rust-performance` §2.1).
 
 ## 3. Forms
 

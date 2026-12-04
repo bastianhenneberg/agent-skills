@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-performance
-description: Measuring and keeping Laravel for Rust pages fast — query budgets per page, batching app-wide feature flags with feature::all, what a database cache store costs, per-request memoisation, N+1 that tracing hides, transaction spans, reading query counts from traces or Postgres logs, and reporting numbers for every step. Use when adding or reviewing a page, shared props, middleware, a list, a cache or rate limit, or when asked for query counts, response times or bundle sizes.
+description: Measuring and keeping Laravel for Rust pages fast — query budgets per page, feature flag queries (and why feature::all writes defaults on guest requests), what a database cache store costs, per-request memoisation, N+1 that tracing hides, transaction spans, reading query counts from traces or Postgres logs, and reporting numbers for every step. Use when adding or reviewing a page, shared props, middleware, a list, a cache or rate limit, or when asked for query counts, response times or bundle sizes.
 ---
 
 # Laravel Rust: performance from the start
@@ -18,14 +18,22 @@ from `npm run build`. Put the query count into a budget test so it can't grow un
 
 ## 2. Where queries hide
 
-### 2.1 Each `feature::active(flag)` is its own query — `feature::all()` batches them (#6512)
+### 2.1 Each `feature::active(flag)` is its own query — `feature::all()` batches, but writes (#6512, corrected)
 
 **Symptom:** several identical-looking `select name, scope, value from features where name in ($1) and scope in ($2)`
-per page. Values are memoised per request, but per flag. `feature::load` batches *scopes* of one flag;
-`laravel::feature::all().await?` loads **all** app-wide flags in one `get_many` and fills the memo, so later
-`feature::active(..)` calls in the request don't query. Three checks: 3 queries → 1. Call it once per request, e.g.
-in `HandleInertiaRequests::share`. Caveat: `all()` also resolves flags without a stored value and stores them.
-Same SQL text doesn't mean same query — the bound parameters differ.
+per page. Values are memoised per request, but per flag; same SQL text, different bound flags. `feature::load`
+batches *scopes* of one flag; `laravel::feature::all().await?` reads **all** app-wide flags with one `get_many` and
+fills the memo — three checks: 3 queries → 1.
+
+**But `all()` settles every registered app-wide flag** (laravel-rust-feature 0.1.5, `check::values` → `settle`): each
+flag without a stored value gets its default resolved **and written** to the `features` table — also flags of
+packages the page never asks about. Called in `HandleInertiaRequests::share`, a guest's `GET` writes rows, and every
+new package flag is decided on the first anonymous request instead of by whoever switches it.
+
+**Rule:** don't call `feature::all()` in shared props or middleware that guests reach. Use it only where the request
+is authenticated and the flags are known to be stored (e.g. a super-admin page listing all switches), or store the
+defaults deliberately (migration/seeder/console) first. Otherwise accept one query per flag the page really checks,
+or memoise the few flags the layout needs with `#[laravel::once]`.
 
 ### 2.2 A database cache store costs queries (#6470)
 
@@ -78,7 +86,7 @@ chunk size and gzip size.
 ## Review checklist
 
 - [ ] Query count, response time, bundle size reported for every changed page.
-- [ ] Budget test per page; no N+1 (`.with`, `with_count`, `feature::all`, `#[laravel::once]`).
+- [ ] Budget test per page; no N+1 (`.with`, `with_count`, `#[laravel::once]`); no `feature::all()` on guest requests.
 - [ ] Index in the migration for every new filter/sort; `EXPLAIN` for scans.
 - [ ] Database-cache costs of rate limits counted.
 - [ ] Slow side effects in jobs, bounded in total.

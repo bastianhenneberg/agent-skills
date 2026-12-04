@@ -104,8 +104,9 @@ index the new queries need into the same migration. `truncate` refuses filtered 
 - One app-wide flag per package or module, nothing else (no `.env` switch next to it) — see `laravel-rust-packages`.
 - `RequireFeature` answers **400**; a switched-off module should look like it doesn't exist → guard with your own
   check that aborts 404.
-- Batch flags per request with `feature::all()`; in tests a flag value is memoised for the whole test
-  (`laravel-rust-performance` §2.1, `laravel-rust-testing` §2.2).
+- A flag without a stored value gets its default resolved and **stored** on first check; `feature::all()` does this
+  for every registered flag at once, so never call it on guest requests (`laravel-rust-performance` §2.1). Decide
+  defaults deliberately. In tests a flag value is memoised for the whole test (`laravel-rust-testing` §2.2).
 
 ## 6. Mail, jobs and timeouts
 
