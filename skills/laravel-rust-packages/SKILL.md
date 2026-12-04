@@ -73,8 +73,10 @@ fn two_factor() -> bool { false }
 route.prefix(&config.path).middleware(RequireFeature::new(two_factor)).group(|route| { /* … */ });
 ```
 Wrong: `TWO_FACTOR_ENABLED=true` in `.env`; a package trait `fn enabled()`; "always on"; env **and** DB side by side.
-**Only exception:** `laravel-rust-devtools` — a developer tool, not an app module: `.env` and debug builds only, so it
-can never be on in production.
+**Only exception:** `laravel-rust-devtools` — a developer tool, not an app module. `.env` and debug builds are only the
+hard lock, so it can never be on in production. **Who** sees it is still the app's decision, through `DevtoolsGate`
+(rule 8); from 0.2.0 the gate may also let someone in itself, e.g. a logged-in super admin plus a switch. The key stays
+the way in for apps without login.
 
 ## 4. Pages, menu, look
 
@@ -128,6 +130,26 @@ Every package README uses exactly these six headings, plus a "Without Inertia" s
 - **Foreign apps without Inertia: Weg 2** — core only, own pages against JSON/Rust functions; README shows an example
   with plain HTML views. `laravel new --rust` already brings Inertia + React, so most apps fit Weg 1.
 
+## 8. The package asks the app who may do something
+
+A package knows no roles, admins or login structure of the app. It asks the app through a trait or gate the app
+implements (`User` trait, `DevtoolsGate`, policies); the answer comes from the app's own rights.
+
+**Why:** Bastian, 04.12.2026: the DevTools must not depend on our super-admin structure — the login structure always
+comes from the app. Same reason as step 4 of the install: an app's rights are the app's.
+
+```rust
+// right — laravel-rust-devtools: the app decides
+struct LoggedIn;
+impl DevtoolsGate for LoggedIn {
+    async fn allows(&self, request: &Request) -> laravel::Result<bool> {
+        request.authenticated().await
+    }
+}
+providers.add(DevtoolsServiceProvider::new().with_gate(LoggedIn));
+```
+Wrong: `if user.role == "super_admin"` inside a package; a package migration that adds roles; importing the app's `User`.
+
 ## Typical mistakes
 
 - Pages live in the app instead of the package → foreign apps get a core nobody can operate.
@@ -146,6 +168,7 @@ Every package README uses exactly these six headings, plus a "Without Inertia" s
 - [ ] Menu items as data (name, route, permission, flag); no menu placement inside the package.
 - [ ] UI ships its own shadcn components, uses only theme variables; README documents variables and `@source`.
 - [ ] UI imports nothing from the core but its public API.
+- [ ] Who-may checks go through a trait/gate the app implements; no app roles or admin names in the package.
 - [ ] Texts de + en inside the package; props and keys treated as semver API.
 - [ ] README: six install steps + Weg 2 example.
 - [ ] Any deviation from this skill has Bastian's yes and is listed here.
