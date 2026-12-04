@@ -7,7 +7,6 @@ description: Measuring and keeping Laravel for Rust pages fast — query budgets
 
 Checked against **laravel-rust 0.1.5**. The starter skills already say: eager load (`.with`), `with_count`, chunk,
 paginate with a fixed `order_by`, slow side effects into jobs. This skill adds how to **measure** and the traps we hit.
-Sources: AI Brain memories (#id).
 
 ## 1. Every step reports numbers
 
@@ -18,7 +17,7 @@ from `npm run build`. Put the query count into a budget test so it can't grow un
 
 ## 2. Where queries hide
 
-### 2.1 Each `feature::active(flag)` is its own query — `feature::all()` batches, but writes (#6512, corrected)
+### 2.1 Each `feature::active(flag)` is its own query — `feature::all()` batches, but writes
 
 **Symptom:** several identical-looking `select name, scope, value from features where name in ($1) and scope in ($2)`
 per page. Values are memoised per request, but per flag; same SQL text, different bound flags. `feature::load`
@@ -35,7 +34,7 @@ is authenticated and the flags are known to be stored (e.g. a super-admin page l
 defaults deliberately (migration/seeder/console) first. Otherwise accept one query per flag the page really checks,
 or memoise the few flags the layout needs with `#[laravel::once]`.
 
-### 2.2 A database cache store costs queries (#6470)
+### 2.2 A database cache store costs queries
 
 With `CACHE_STORE=database` every rate limit costs SQL: `check` = 1 read, `attempt`/`hit` = read + compare-and-swap.
 Tests with the memory cache under-count this; report the production number. Throttles on every request (global
@@ -46,7 +45,7 @@ middleware) are worth Redis or a cheaper key.
 Values used by both the handler and shared props (settings, counts, the current user's permissions) go through
 `#[laravel::once]`; a settings struct read with `Settings::current()` in five places is five queries without it.
 
-### 2.4 The database opens lazily (#6319)
+### 2.4 The database opens lazily
 
 The first query opens the connection. A request that never queries (e.g. `/up`) never proves the DB works — and
 never pays for it.
@@ -57,12 +56,12 @@ never pays for it.
   `elapsed`, `location`, `bindings` (values `None` by default).
 - **Traces:** a trace collector that stores per-request summaries (queries, duration, status) and spans with
   `db.query.text` lets you read counts after clicking a page; keep summaries computed at write time — recomputing from
-  a truncated trace under-counts (#6438, #6457).
+  a truncated trace under-counts.
 - **Postgres log:** sqlx uses prepared statements, so the log shows `LOG:  execute sqlx_s_N: …`, not `statement:`.
   Grep `-E "LOG:  (execute|statement)"`, and only on a database you own (`ALTER DATABASE … SET log_statement='all'`,
-  reset afterwards) (#6343).
+  reset afterwards).
 
-## 4. What hides an N+1 (#6462)
+## 4. What hides an N+1
 
 - The framework writes `db.query.text` also for BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE. Counting "repeated
   statements" by text then flags every second transaction; drop boundary spans first.
@@ -90,3 +89,4 @@ chunk size and gzip size.
 - [ ] Index in the migration for every new filter/sort; `EXPLAIN` for scans.
 - [ ] Database-cache costs of rate limits counted.
 - [ ] Slow side effects in jobs, bounded in total.
+- [ ] Code readable for people: domain names, short steps, framework forms, comments only for the why.

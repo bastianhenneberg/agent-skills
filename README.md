@@ -38,14 +38,10 @@ Each skill only adds what the framework's own skills don't say, and names where 
 
 ## Where the rules come from
 
-Every rule starts as a decision or learning in our project memory, gets written up as a wiki article, and lands here
-once it holds:
+Every rule comes from a real case in a Laravel for Rust app or package — a bug, a review finding or a decision — and
+lands here once it holds, in its short, enforceable form with symptom, cause and code.
 
-1. **Memory** — the decision with the exact quote and date (e.g. AI Brain memory #6500, learning #6504).
-2. **Wiki** — the explained version with context and examples.
-3. **Skill** — the short, enforceable form an agent loads while working.
-
-Each rule names its source (case, date, decision or task) and the `laravel-rust` version it was checked against.
+Each skill names the `laravel-rust` version its rules were checked against.
 When the framework changes, re-check the rule and bump that version instead of guessing.
 
 ## Layout

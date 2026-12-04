@@ -5,13 +5,24 @@ description: The one pattern every Laravel for Rust package of ours follows — 
 
 # Laravel Rust Packages: one pattern for all
 
-Checked against **laravel-rust 0.1.5**. Source: Bastian, 04.12.2026, decision memory #6500, learning #6504, task #10673.
-Whoever knows one of our packages knows all of them. Bastian: „ich will keinen gemischten Weg haben … es muss eine
-einheitliche Linie da drin sein.“ A deviation needs a reason and Bastian's yes, and is written down here.
+Checked against **laravel-rust 0.1.5**.
+Whoever knows one of our packages knows all of them: one line, no mixed ways. A deviation needs a reason and the
+maintainer's yes, and is written down here.
 
 Framework APIs: read `<docs>/packages.md`, `feature-flags.md`, `requests.md` (path via
 `.agents/skills/writing-laravel-rust-apps/scripts/docs-path.sh`). Do not guess an API; the sketches below are checked
 against those docs. Models: Laravel Fortify + starter kits, Horizon/Pulse, Django allauth, Better-Auth.
+
+## 0. The public API reads like Laravel
+
+A package is read far more often than it is written — by whoever installs it, reviews it or checks what it does to
+their app. Its public API should read like Laravel's own: a person sees what happens without opening the source.
+
+- Builder and function names say the effect: `DevtoolsServiceProvider::new().with_gate(LoggedIn)`,
+  `feature::activate(two_factor)`, `Token::for_user(&user)` — not `configure(opts)` or `init(cfg, true)`.
+- No boolean or positional flags in public signatures; a named builder method or an enum per option.
+- Few public types, each documented with a runnable example; private plumbing stays `pub(crate)`.
+- README and docs use the same words as the code, and the six install steps (§5) read top to bottom.
 
 ## 1. Core without UI, UI optional as a dependency
 
@@ -20,8 +31,8 @@ against those docs. Models: Laravel Fortify + starter kits, Horizon/Pulse, Djang
 | **Core** (always) | logic, migrations, routes (prefix configurable), middleware, events, texts de/en, the flag, console commands | crate + one `ServiceProvider` |
 | **UI** (optional) | Inertia/React pages, profile sections, menu items as data | Cargo feature `ui` + npm package, **as a dependency** |
 
-**Why:** apps without Inertia must be able to use the core; our apps must get page updates with the package update
-(„Wenn da Updates in den Seiten sind, sollten die schon mitkommen“, 04.12.2026, #6500). Rejected: always-UI, two UIs,
+**Why:** apps without Inertia must be able to use the core; our apps must get page updates with the package update,
+which a copied UI never does. Rejected: always-UI, two UIs,
 copying the UI into the app.
 
 ```toml
@@ -39,7 +50,7 @@ Wrong: pages under the app's `resources/js/pages/` (state of MCP and permissions
 2. **JSON** on the same routes when the client asks for it (`request.wants_json()`, like Fortify).
 3. **Console commands** so the package works with no pages at all (like `passport:client`).
 
-**Why:** task #10673 — „ohne jede Oberfläche bedienbar“; Weg-2 apps build their own pages against these.
+**Why:** a package must be usable without any UI; Weg-2 apps build their own pages against these.
 
 ```rust
 // right — one handler, page or JSON
@@ -62,8 +73,7 @@ Wrong: logic only inside a handler; a command or JSON route that re-implements w
 Each package has one application-wide flag, `#[flag(name = "<package>")]`, stored in the `features` table, switched only
 with `feature::activate` / `feature::deactivate`. Our super-admin page calls these; a foreign app calls the same.
 
-**Why:** Bastian, 04.12.2026: „Nicht einmal Datenbank, ENV, immer aktiv. Also es muss eine einheitliche Linie da drin
-sein.“ (#6500). Already this way: `module.manager`, `module.crm`, `mcp`, `authentication`, `theme`.
+**Why:** one way to switch every package — not database here, `.env` there and "always on" elsewhere. Already this way: `module.manager`, `module.crm`, `mcp`, `authentication`, `theme`.
 
 ```rust
 // right — in the package; #[flag] needs no registration (see feature-flags.md, laravel-rust-mcp's `mcp`)
@@ -86,7 +96,7 @@ the way in for apps without login.
 - **shadcn**: the UI ships every shadcn component it uses. Colours, radii, fonts come only from the app's shadcn theme
   variables, with shadcn defaults as fallback. The app adds one `@source` line for the package files.
 
-**Why:** Bastian, 04.12.2026 (#10673): the package does not know the app's menu; relying on the app's components breaks
+**Why:** the package does not know the app's menu; relying on the app's components breaks
 as soon as the app builds one differently.
 
 ```rust
@@ -135,7 +145,7 @@ Every package README uses exactly these six headings, plus a "Without Inertia" s
 A package knows no roles, admins or login structure of the app. It asks the app through a trait or gate the app
 implements (`User` trait, `DevtoolsGate`, policies); the answer comes from the app's own rights.
 
-**Why:** Bastian, 04.12.2026: the DevTools must not depend on our super-admin structure — the login structure always
+**Why:** the DevTools must not depend on our super-admin structure — the login structure always
 comes from the app. Same reason as step 4 of the install: an app's rights are the app's.
 
 ```rust
@@ -152,8 +162,7 @@ Wrong: `if user.role == "super_admin"` inside a package; a package migration tha
 
 ## 9. Building and releasing a package
 
-Learnings from laravel-rust-permissions and laravel-rust-devtools (laravel-rust 0.1.4/0.1.5, memories #6273, #6434,
-#6448, #6468, #6513, #6514):
+Learnings from laravel-rust-permissions and laravel-rust-devtools (laravel-rust 0.1.4/0.1.5):
 
 - **Private types stay private:** `Inject<T>` in a `pub` handler pulls `T` into the public API ("type is more private
   than the item"). Resolve inside the handler with `laravel::resolve::<T>().await?` and have the provider always
@@ -203,4 +212,5 @@ Learnings from laravel-rust-permissions and laravel-rust-devtools (laravel-rust 
 - [ ] README: six install steps + Weg 2 example.
 - [ ] No private type in a public signature; `i64` ids.
 - [ ] Installed like a stranger from the README; release binary checked; bundled licences shipped.
-- [ ] Any deviation from this skill has Bastian's yes and is listed here.
+- [ ] Any deviation from this skill has the maintainer's yes and is listed here.
+- [ ] Public API reads like Laravel: names say the effect, no flag arguments, documented examples.

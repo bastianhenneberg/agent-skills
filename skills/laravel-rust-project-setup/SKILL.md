@@ -5,8 +5,7 @@ description: Setting up, upgrading and gating a Laravel for Rust app or package 
 
 # Laravel Rust: project setup, upgrades and gates
 
-Checked against **laravel-rust 0.1.5** (CLI 0.3.0, Rust 1.100). Sources: AI Brain memories (#id) and the wiki
-article "Rust-Projekte sauber aufsetzen".
+Checked against **laravel-rust 0.1.5** (CLI 0.3.0, Rust 1.100).
 
 ## 1. Skills and their order
 
@@ -59,7 +58,7 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 ```
 Packages: `[lints] workspace = true` and `#![warn(missing_docs, clippy::missing_errors_doc, clippy::must_use_candidate)]`
-in `lib.rs`. Don't enable `unreachable_pub`: package migrations must be `pub` (#6436).
+in `lib.rs`. Don't enable `unreachable_pub`: package migrations must be `pub`.
 Fix a lint rather than silencing it; when silencing is right, `#[expect(clippy::…, reason = "…")]`, never `#[allow]`.
 
 **Lint packages through the workspace:** a package depends on `laravel-rust` with `default-features = false,
@@ -95,7 +94,7 @@ unknown-git = "deny"
 ```
 Keep the licence list exact; cargo-deny warns about allowed licences nobody uses.
 
-**cargo-deny-action brings Rust 1.85** (#6440): its image's cargo can't parse the `include` in the starter's
+**cargo-deny-action brings Rust 1.85**: its image's cargo can't parse the `include` in the starter's
 `.cargo/config.toml` → "failed to parse key `include`". Set the toolchain:
 ```yaml
 - uses: EmbarkStudios/cargo-deny-action@v2
@@ -104,7 +103,7 @@ Keep the licence list exact; cargo-deny warns about allowed licences nobody uses
 ```
 A container action checks with **its image's** tools; "green locally" says nothing — reproduce the image.
 
-**Third-party `laravel-*` crates** (#6432): many appeared in bulk as AI ports of PHP packages, tests only in the repo,
+**Third-party `laravel-*` crates**: many appeared in bulk as AI ports of PHP packages, tests only in the repo,
 some pinned to old framework versions. Before adopting one: download the `.crate`, run `cargo generate-lockfile` +
 `cargo deny check` in a throwaway probe project, read the source, and check repo age/commit history and the author's
 other crates. Prefer our own thin layer over a faithful PHP port.
@@ -115,12 +114,12 @@ other crates. Prefer our own thin layer over a faithful PHP port.
   (`echo "RUST_VERSION=$(cat .github/rust-version)" >> "$GITHUB_ENV"`). `stable` changes between your local run and
   the push: clippy 1.100 newly flags `opt.map(f).unwrap_or_default()` (→ `map_or_else`), and applies
   `allow-expect-in-tests` to helper functions in `tests/*.rs` — an `#[expect(clippy::expect_used)]` there is needed on
-  1.99 and an error on 1.100. Write code that needs neither (#6441).
+  1.99 and an error on 1.100. Write code that needs neither.
 - **Reproduce CI locally:** a script (`scripts/rust-like-ci.sh`) runs fmt, clippy and tests in `rust:<version>` with
   `rustup component add rustfmt clippy`, `--user $(id -u):$(id -g)`, CARGO_HOME/target under `~/.cache`, and its own
   Postgres in its own Docker network. Run it before every push, next to the local toolchain.
 - A second job on `stable` with `continue-on-error` and a `::warning::` shows new lints without turning main red.
-- **Automated toolchain bumps with `GITHUB_TOKEN`** (#6443): a push touching `.github/workflows/` is rejected (no
+- **Automated toolchain bumps with `GITHUB_TOKEN`**: a push touching `.github/workflows/` is rejected (no
   `workflows` permission) — hence the version lives outside `ci.yml`; events caused by `GITHUB_TOKEN` start no
   workflows except `workflow_dispatch`/`repository_dispatch` — so `ci.yml` has `workflow_dispatch` and the bump
   workflow runs `gh workflow run ci.yml --ref <branch>` (`actions: write`); "Allow GitHub Actions to create and approve
@@ -131,7 +130,7 @@ other crates. Prefer our own thin layer over a faithful PHP port.
 - **Vitest in CI:** laravel-vite-plugin aborts under `CI=true`; leave it out under Vitest (`laravel-rust-testing` §8).
 - A push counts as done only when every CI job is green.
 
-## 5. Cleanliness that can't get worse unnoticed (#6446, #6449)
+## 5. Cleanliness that can't get worse unnoticed
 
 - **Unused Rust:** `cargo shear --deny-warnings` (MIT). It knows lib names like `laravel` (no false alarm, unlike
   cargo-machete/udeps) and finds `.rs` files no `mod` line reaches. Add migration folders as
@@ -155,7 +154,7 @@ other crates. Prefer our own thin layer over a faithful PHP port.
 
 - **Remove the starter's examples** with the first feature (`laravel-rust-backend` §2.3), and review the whole tree
   against the scaffold commit once.
-- **An upgrade is lockfile + scaffold diff** (#6445, #6450): the crate's changes are small; the template changes more
+- **An upgrade is lockfile + scaffold diff**: the crate's changes are small; the template changes more
   (0.1.5: web fallback `.without_middleware::<PreventRequestForgery>()` so a POST to an unknown URL is 404 not 419,
   corrected skills, `docs-path.sh`, `.gitattributes`, `npm run dev` watching migrations, `User::id: u64` — don't take
   that one). Generate a fresh scaffold with `~/.laravel/bin/laravel new --rust` into a throwaway folder (the Composer
@@ -168,13 +167,13 @@ other crates. Prefer our own thin layer over a faithful PHP port.
 
 - The starter's `.cargo/config.toml` sets `build.build-dir = "{cargo-cache-home}/build/laravel-rust"`: **all checkouts
   share intermediate artefacts**, even with another `CARGO_TARGET_DIR`. A second worktree with a different state of a
-  path package poisons the cache ("no `X` in the root") (#6436, #6356). For throwaway clones set both
+  path package poisons the cache ("no `X` in the root"). For throwaway clones set both
   `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` (≈ 7 GB, delete afterwards); after an accident `cargo clean -p <pkg>`.
   To start warm, copy the existing target with `cp -a --reflink=auto` into your own directory.
 - **Gates count only from a fresh clone** too (`git clone`, `--locked`): ignored `.env`, `public/build`, `node_modules`
-  make local gates green that fail in CI (#6315).
+  make local gates green that fail in CI.
 - Mutations and builds that would rewrite `public/build` or trigger a file watcher run in a copy (worktree or rsync
-  without `target/node_modules`, `node_modules` symlinked), never in a tree others use (#6367).
+  without `target/node_modules`, `node_modules` symlinked), never in a tree others use.
 
 ## Checklist for a new app or package
 
@@ -185,3 +184,4 @@ other crates. Prefer our own thin layer over a faithful PHP port.
 5. CI covers the workspace: `fmt --all`, `clippy --workspace --all-targets -D warnings`, `test --workspace`, frontend
    check/types/test/build, cleanliness job (cargo-shear, knip, leftover rules, translation test).
 6. `i64` ids; product rules (languages, toasts, layout, performance numbers) in `AGENTS.md`.
+7. Readability for people as a review point in `AGENTS.md`: code reads like Laravel (`laravel-rust-backend` §0).

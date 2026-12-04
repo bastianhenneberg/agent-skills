@@ -6,14 +6,14 @@ description: Inertia v3 + React + Tailwind 4 + shadcn traps in Laravel for Rust 
 # Laravel Rust: Inertia frontend traps
 
 Checked against **laravel-rust 0.1.5**, Inertia 3.x, React 19, Tailwind 4, shadcn. Base: the framework skill
-`inertia-frontend` and `<docs>/inertia.md`. Sources: AI Brain memories (#id).
+`inertia-frontend` and `<docs>/inertia.md`.
 
 ## 1. Toasts: every change answers with one
 
 Product rule: every action that changes something answers with a toast (shadcn Sonner), in every supported language;
 validation errors stay on the field in addition.
 
-### 1.1 Flash only where Inertia's middleware has run (#6285, #6431, #6436)
+### 1.1 Flash only where Inertia's middleware has run
 
 **Symptom:** `inertia::flash` in middleware that runs before `HandleInertiaRequests`, in a 419 handler, or inside
 `HandleInertiaRequests::share` → 500 "routes without Inertia's middleware".
@@ -31,7 +31,7 @@ The session key Inertia uses for flash (`"inertia.flash_data"`, `inertia::sessio
 framework update can rename it silently. If you need it (e.g. so the early-redirect toast is not a prop that "Back"
 replays), keep it in one constant with a comment and one test helper, and have a test that fails when the key changes.
 
-### 1.2 Mount the toaster once, react to `flash` (#6285)
+### 1.2 Mount the toaster once, react to `flash`
 
 `toast()` before `<Toaster>` is mounted is lost, and `router.on('flash')` fires on first load before mount. Robust:
 a persistent root layout that renders `<Toaster>` and shows `flash.toast` in an effect — each visit brings a new
@@ -52,7 +52,7 @@ In tests assert the toast on the **followed** page (`laravel-rust-testing` §2.4
 
 ## 2. Shared props and client state
 
-### 2.1 Redirect back to the same URL fires `success`, not `navigate` (#6274)
+### 2.1 Redirect back to the same URL fires `success`, not `navigate`
 
 Inertia 3 fires `navigate` only on first load, new visits and history; after a form redirect back to the same URL only
 `success` (and `finish`). Code that keeps DOM state outside React from props (`<html class="dark">`, `lang`,
@@ -63,31 +63,31 @@ router.on('navigate', (event) => apply(event.detail.page.props));
 router.on('success', (event) => apply(event.detail.page.props));
 ```
 
-### 2.2 A page prop with a shared prop's name shadows it — also in the root view (#6274)
+### 2.2 A page prop with a shared prop's name shadows it — also in the root view
 
 A page's own `theme` (object) replaced the shared `theme` (string); the root view read `page.props.theme` and rendered
 `data-theme="[object Object]"`. Shared props the root view reads are reserved names; test them on every page that has
 own props (`assert_see_html(r#"data-theme="…""#)`).
 
-### 2.3 Prefetch and server side effects don't mix (#6279)
+### 2.3 Prefetch and server side effects don't mix
 
 `<Link prefetch>` loads on hover (`Purpose: prefetch`); a click within the cache time renders from cache and sends
 **no** request. A side effect on GET (remember the last module) then misses real clicks; skipping prefetch requests
 server-side (`request.prefetch()`) only fixes the false hit on hover. Links whose visit the server must register get
 no `prefetch`; keep the `request.prefetch()` guard as well. Prove hover and click separately in the browser.
 
-### 2.4 Props stay in browser history (#6411)
+### 2.4 Props stay in browser history
 
 Inertia stores every page with its props in `history.state`; "Back" shows them without asking the server, also after
 logout. `clear_history()` only works with `encrypt_history(true)` (global in `HandleInertiaRequests::configure` or per
 render). One-time secrets (2FA secret, recovery codes) go into `inertia::flash`, which isn't kept in history. Check in
 the browser: visit, navigate away, change state, go back, inspect `history.state.page.props`.
 
-### 2.5 `props! { x }` shorthand only borrows (#6436)
+### 2.5 `props! { x }` shorthand only borrows
 
 For a nested `Props` value write `x => x`; the shorthand borrows, and the nested value then lacks `Serialize`.
 
-### 2.6 Breadcrumbs through the layout callback (#6436)
+### 2.6 Breadcrumbs through the layout callback
 
 Pass finished breadcrumb text through `Page.layout = (props) => ({ breadcrumbs: … })` instead of a generic on
 `usePage`; layout props include the shared props, translations included.
@@ -100,20 +100,20 @@ Shared props run on every request, guests included. Cache per-request values wit
 
 ## 3. Forms
 
-### 3.1 After success, `useForm` takes the sent data as new defaults — secrets included (#6338)
+### 3.1 After success, `useForm` takes the sent data as new defaults — secrets included
 
 With a `current_password` field the Save button stays active after saving (`isDirty`), and the password stays in
 memory as a default. Don't keep secrets in `useForm` state: send them via `transform`, or after success call
 `form.setDefaults({ ...form.data, current_password: '' })`. Check after every save that the button greys out again.
 
-### 3.2 Redirects with a `#fragment` come back as 409 (#6420)
+### 3.2 Redirects with a `#fragment` come back as 409
 
 `redirect!(profile::edit).with_fragment("two-factor")` answers an Inertia request with **409** and
 `x-inertia-redirect: …/profile#two-factor` (XHR loses fragments). That's a redirect, not a version conflict — read
 the response headers before calling a 409 an error. Manual Inertia requests need `X-Inertia-Version` from the page's
 `"version"`.
 
-## 4. Pagination (#6436)
+## 4. Pagination
 
 `paginate(n)` gives `current_page`, `last_page`, `previous_page_url`, `next_page_url`. A page past the last returns an
 empty table — `laravel::abort_if(found.current_page() > found.last_page(), 404)?` yourself. The built-in `links` carry English HTML labels; for
@@ -122,21 +122,21 @@ tie-breaker.
 
 ## 5. Build and bundle
 
-- **Everything under `resources/js/pages/` becomes a page chunk** — `*.test.tsx`, helpers, stories included (#6369).
+- **Everything under `resources/js/pages/` becomes a page chunk** — `*.test.tsx`, helpers, stories included.
   Keep tests in `resources/js/tests/`.
 - Package pages are found by Inertia only under the app's `pages/`; re-export them with one-line files, and add an
   `@source` line for the package to `app.css` (see `laravel-rust-packages`).
 - **Tailwind 4 scans everything not git-ignored**, test files included — a test titled "grow" adds `.grow` to the
-  shipped CSS (#6458). Pin sources: `@import 'tailwindcss' source('.');` (or `source(none)` + `@source …`). Check by
+  shipped CSS. Pin sources: `@import 'tailwindcss' source('.');` (or `source(none)` + `@source …`). Check by
   moving `tests/` away, building, and diffing the CSS.
 - Pre-built JS shipped in a crate or repo needs a licence file of the bundled packages: Vite 8/Rolldown drops
-  `@license` comments when minifying (#6448).
+  `@license` comments when minifying.
 - Keep pages small: heavy widgets (`input-otp`, croppers) in their own lazily loaded chunk; report bundle sizes from
   `npm run build` for each changed page.
 
 ## 6. Components
 
-### 6.1 Don't mount measuring libraries inside a running transform animation (#6291, #6308)
+### 6.1 Don't mount measuring libraries inside a running transform animation
 
 react-easy-crop measured its container with `getBoundingClientRect` while shadcn's dialog animated `zoom-in-95`: all
 sizes too small, never re-measured (ResizeObserver ignores transforms) → saved crop ≠ circle. Render croppers, charts
@@ -154,11 +154,11 @@ Test three cases: first open, reopen during the close animation, close during th
 
 - Use shadcn components and theme tokens only; no hand-rolled colours or radii, no page-level `max-w-*`.
 - `FieldLabel` brings `w-fit` and its own selected-option marker; for radio rows in a list use plain `Label`, and use
-  shadcn `RadioGroup` instead of building one (#6436).
+  shadcn `RadioGroup` instead of building one.
 - `shadcn apply <preset>` writes into `:root`/`.dark` of the main CSS and installs fonts via npm (fails on local
   workspace packages). Run it in a throwaway copy (package.json without local workspace packages, copy
   `vite.config.ts`), then move the blocks under `[data-theme='x']` / `.dark[data-theme='x']`; font variables into the
-  theme, not `@theme inline`. `npx shadcn preset decode <code> --json` shows base colour, font and radius (#6274).
+  theme, not `@theme inline`. `npx shadcn preset decode <code> --json` shows base colour, font and radius.
 
 ## Review checklist
 
@@ -170,3 +170,4 @@ Test three cases: first open, reopen during the close animation, close during th
 - [ ] Secrets not in `useForm` defaults, not in props that stay in history.
 - [ ] Out-of-range pages 404; page navigation translated.
 - [ ] No tests under `pages/`; Tailwind sources pinned; bundle sizes reported.
+- [ ] Code readable for people: domain names, short steps, framework forms, comments only for the why.

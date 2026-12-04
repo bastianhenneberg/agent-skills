@@ -7,10 +7,32 @@ description: Backend patterns and traps for Laravel for Rust apps beyond the sta
 
 Checked against **laravel-rust 0.1.5**. Base: the framework skills `writing-laravel-rust-apps`,
 `database-and-models`, `validation-and-input`, `queues-and-workflows`, and the bundled docs
-(`.agents/skills/writing-laravel-rust-apps/scripts/docs-path.sh`). Never guess an API from Laravel PHP. Sources: AI
-Brain memories (#id).
+(`.agents/skills/writing-laravel-rust-apps/scripts/docs-path.sh`). Never guess an API from Laravel PHP.
 
-## 1. Ids are `i64` — the starter's `u64` is wrong for us (#6447)
+## 0. Code is written for people to read and check
+
+Laravel's whole spirit is code a person reads once and understands — to check what it does, not only to run it. Hold
+Rust code to the same bar; a reviewer must be able to verify a rule by reading, without running a debugger.
+
+- Name things after the domain (`actions::users::invite`, `may_remove_own_rights`), not after the mechanism
+  (`process`, `handle_data`, `Manager`, `utils`).
+- Short functions that read top to bottom like the steps of the operation; early returns over nested `match`/`if`.
+- The framework's expressive forms over hand-rolled plumbing: `route!`, `redirect!`, `props!`, `invalid!`,
+  `abort_if`, `Valid<T>` — the same words the docs and the next reader use.
+- No clever generics, macros or trait layers for a single caller; repeat two lines rather than hide them.
+- Comments only for a non-obvious *why*. If code needs a comment to say *what* it does, rename or split it.
+
+```rust
+// readable — every line is a step of "invite a user"
+pub async fn invite(input: InviteUser) -> laravel::Result<User> {
+    let user = User::create_invited(&input).await?;
+    mail::to(&user).send(Invitation::new(&user)).await?;
+    Ok(user)
+}
+```
+Wrong: a generic `ResourceService<T, R: Repository>` with one implementor; a `process()` that does five things.
+
+## 1. Ids are `i64` — the starter's `u64` is wrong for us
 
 **Contradiction:** since 0.1.5 `laravel new --rust` generates `User::id: u64`, and the framework skills' examples use
 `u64` (community PR laravel/rust#129, template only). **Rule:** primary and foreign keys stay `i64`.
@@ -46,7 +68,7 @@ translated half on the server and half on the client, the "can't remove your own
 drifted and became a hole. **Rule:** before adding code, search for the existing way and use it; if two exist, remove
 one in the same change. URLs always come from the server (`route!`).
 
-### 2.3 Starter examples run in production until you delete them (#6429)
+### 2.3 Starter examples run in production until you delete them
 
 The starter wires live examples: `example_middleware` on every web request, `schedule.command("inspire").hourly()`,
 a private channel `example-channel` that returns `true` for everyone, `/api/version` revealing the framework version,
@@ -56,18 +78,18 @@ the first real feature. Diff reviews never see them — review the whole tree ag
 
 ## 3. Models and the database
 
-### 3.1 A query update doesn't touch the model in memory (#6403)
+### 3.1 A query update doesn't touch the model in memory
 
 `update!(User::query().filter(..) { name, .. })` writes only to the database; `mail::to(&user)` afterwards still uses
 the old name. And `update!(user { .. })` on a model writes only columns that differ from the in-memory state — with a
 stale model, changes are silently dropped. After a conditional query update, set the fields you still use in memory or
 reload the model.
 
-### 3.2 Conditions of a write belong in its `WHERE` (#6401)
+### 3.2 Conditions of a write belong in its `WHERE`
 
 See `laravel-rust-security` §3.3: `if` before `update!` races; filter in the query and check the row count.
 
-### 3.3 A transaction takes everything with it (#6273, #6470)
+### 3.3 A transaction takes everything with it
 
 Inside `db::transaction` every query joins — also model queries not using `tx`, and the database cache, session and
 queue stores. Nested `db::transaction` is a savepoint. Use it: "must not lock yourself out" = write the change
@@ -75,7 +97,7 @@ queue stores. Nested `db::transaction` is a savepoint. Use it: "must not lock yo
 back. Simpler and more correct than re-computing rights up front. But a rate-limit hit inside a rolled-back
 transaction is rolled back too.
 
-### 3.4 Unique check + unique index (#6476)
+### 3.4 Unique check + unique index
 
 Validate uniqueness in the action **and** keep the unique index. Under concurrency the index wins and the loser gets a
 database error — map it to the field error instead of a 500.
@@ -88,10 +110,9 @@ index the new queries need into the same migration. `truncate` refuses filtered 
 ## 4. Input
 
 - `#[laravel::input]` / `Validate` rejects `#[serde(flatten)]` (validation-macros, names.rs) — declare fields
-  directly, or use a newtype (#6436, #6438).
+  directly, or use a newtype.
 - `#[transform(lowercase)]` and friends run only through `Valid<T>`, `ValidRequest`, `request.parse()`, `json()`,
-  `Query<T>` — not through `serde_json::from_value` + `validate()` (e.g. in an MCP tool). Normalise in the action
-  (#6476).
+  `Query<T>` — not through `serde_json::from_value` + `validate()` (e.g. in an MCP tool). Normalise in the action.
 - Deserialize a settings struct directly instead of copying it field by field into an input struct.
 - Framework convenience rules next to an app's own guarded check are a bypass (`current_password`, security §3.1).
 
@@ -99,7 +120,7 @@ index the new queries need into the same migration. `truncate` refuses filtered 
 
 - **Runtime switches, not Cargo features:** turn modules on per installation with a feature flag stored in the
   `features` table (`#[flag(name = "module.crm")]`, `feature::activate`/`deactivate`), switched by a super-admin page
-  or console. Cargo features mean one build and deploy per customer and N test combinations, for a few MB (#6260).
+  or console. Cargo features mean one build and deploy per customer and N test combinations, for a few MB.
   All migrations always run, so switching on is instant.
 - One app-wide flag per package or module, nothing else (no `.env` switch next to it) — see `laravel-rust-packages`.
 - `RequireFeature` answers **400**; a switched-off module should look like it doesn't exist → guard with your own
@@ -110,7 +131,7 @@ index the new queries need into the same migration. `truncate` refuses filtered 
 
 ## 6. Mail, jobs and timeouts
 
-### 6.1 Texts outside a request have no translator (#6424)
+### 6.1 Texts outside a request have no translator
 
 `laravel_localization::Scope` is task-local and set only by the `DetectLocale` middleware. Console, jobs, scheduler
 and MCP get `Scope::current() == None`, and `trans()` returns the key. Take the translator from the container:
@@ -130,14 +151,14 @@ pub async fn in_language_of<F: IntoFuture>(user: &User, work: F) -> F::Output {
 ```
 Mails go out in the **recipient's** language, not the sender's.
 
-### 6.2 The user's language is a scope, not a cookie (#6271)
+### 6.2 The user's language is a scope, not a cookie
 
 Store the choice in `users.locale` (NULL = follow the browser). A middleware in the `web` stack before Inertia runs the
 rest of the request in `Scope::new(scope.translator().clone(), locale).with_supported(..)` and sets
 `Content-Language`; `trans()`, the Inertia `locale` prop and validation messages follow. Setting the `locale` cookie
 instead fails: the web stack encrypts cookies while `DetectLocale` reads them raw, and a cookie is per device.
 
-### 6.3 A library "timeout" is rarely a total timeout (#6311–#6325)
+### 6.3 A library "timeout" is rarely a total timeout
 
 The framework ships no SMTP transport; apps add one (e.g. lettre) as a custom driver in `src/support/`. What we learnt:
 - lettre's async `timeout` covers only `TcpStream::connect`; greeting, TLS, AUTH and DATA have none. Wrap the whole
@@ -164,7 +185,7 @@ into the log (`laravel-rust-security` §6).
 
 - `Inject<T>` in a `pub` handler of a package pulls `T` into the public API ("type is more private than the item").
   Keep `T` internal and call `laravel::resolve::<T>().await?` in the handler; the provider always registers an
-  instance (an empty default if needed) (#6273).
+  instance (an empty default if needed).
 - A package that needs the app's user type stores a generic fn pointer (`actor::<U>` loading
   `request.user::<U>()`) from a builder like `keep_for_self::<U>()`, so its routes and handlers stay non-generic.
 
@@ -178,10 +199,11 @@ into the log (`laravel-rust-security` §6).
   back-pressure, graceful SIGTERM) holds for a single server without scaling. Missing is operations: logs only with
   `--debug`, no metrics, unsafe defaults (origins `*`, no rate limit). Set origins, rate limit, max connections and
   sizes explicitly, run under a supervisor bound to 127.0.0.1 with TLS at the proxy, probe `/up` and `connections`.
-  Split "dev only" in docs into core vs operations by reading the source before deciding (#6464).
+  Split "dev only" in docs into core vs operations by reading the source before deciding.
 
 ## Review checklist
 
+- [ ] Reads like Laravel: domain names, short steps, framework forms, no single-use abstraction.
 - [ ] `i64` ids everywhere, including new packages.
 - [ ] Every operation in one action used by all callers; no second way left behind.
 - [ ] No starter example code left running.

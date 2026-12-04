@@ -5,8 +5,8 @@ description: Security traps in Laravel for Rust apps that the framework docs and
 
 # Laravel Rust: security traps
 
-Checked against **laravel-rust 0.1.5** unless a rule names another version. Each rule names its source (AI Brain
-memory #id). The framework skill `auth-and-authorization` stays the base; this skill adds what it misses.
+Checked against **laravel-rust 0.1.5** unless a rule names another version.
+The framework skill `auth-and-authorization` stays the base; this skill adds what it misses.
 
 Before building anything new in this area, read the standard first (NIST SP 800-63B, OWASP ASVS/Cheat Sheets, RFCs)
 and well-known implementations (Laravel Fortify, Django allauth, Better Auth). When they disagree with a habit, the
@@ -14,7 +14,7 @@ standard wins.
 
 ## 1. Rate limits
 
-### 1.1 `Limit::per_minute(n)` is a GCRA bucket, not a fixed window (#6415, #6360, #6438, #6470)
+### 1.1 `Limit::per_minute(n)` is a GCRA bucket, not a fixed window
 
 **Symptom:** after 5 wrong codes a second device gets in ~15 s later; a manual test "unlocks" between two tool calls.
 **Cause:** `laravel::rate_limit` (laravel-rust-cache) is GCRA: a burst of `n`, then one new attempt every
@@ -29,7 +29,7 @@ a fixed window.
 - In tests call `app.freeze_time()` before "n allowed, n+1 refused", otherwise elapsed time refills a slot and the
   test flakes. `app.travel(…)` then proves the refill.
 
-### 1.2 Count the attempt *before* a slow check — the docs' `check`/`hit` login pattern is bypassable (#6349)
+### 1.2 Count the attempt *before* a slow check — the docs' `check`/`hit` login pattern is bypassable
 
 **Contradiction:** `rate-limiting.md` ("Counting only some attempts") shows a login with `check` → verify password →
 `hit` on failure. **Symptom:** sequentially the lock works after 5 tries; 20 parallel requests all get "wrong
@@ -48,7 +48,7 @@ rate_limit::clear(&key).await?;
 Wrong: `rate_limit::check(..)` → `hash::check(..)` → `rate_limit::hit(..)` around anything slow (password, external
 call, mail send). Test it with `join_all` over parallel failures, not with a loop.
 
-### 1.3 A rate limit is not a ceiling: guessable factors need lockout and a notice (#6501)
+### 1.3 A rate limit is not a ceiling: guessable factors need lockout and a notice
 
 **Symptom:** TOTP check limited to 5/min + 20/h per account, three reviews passed it — yet an attacker with the
 password may guess forever (480/day ≈ 41 % hit chance per year at ±1 step) and the owner never learns.
@@ -60,7 +60,7 @@ OWASP ASVS 5.0 6.3.5 (notify on partially successful authentication).
    the ceiling, unlock via password reset or an admin.
 3. **Notice** — mail the owner after a few failures ("someone knows your password"), at most once per hour.
 
-### 1.4 The bucket counter lives in the cache store (#6407, #6470)
+### 1.4 The bucket counter lives in the cache store
 
 - Keys are stored hashed (`rate_limit:<hex of the first 16 bytes of SHA-256(key)>`, value = TAT in ns); a `LIKE` on
   the plain key never matches. To reset your own probe, find the fresh row by expiration — never delete by pattern
@@ -70,7 +70,7 @@ OWASP ASVS 5.0 6.3.5 (notify on partially successful authentication).
 
 ## 2. Secrets at rest
 
-### 2.1 Low-entropy codes need a slow, salted hash (#6502)
+### 2.1 Low-entropy codes need a slow, salted hash
 
 **Symptom:** recovery codes "stored hashed" as `sha256(code)`; `printf CODE | sha256sum` is found in the table.
 50-bit codes fall to one GPU in a day — for all accounts at once, since there is no salt.
@@ -80,7 +80,7 @@ ASVS 5.0 6.5.2.
 PINs, short API codes) use `laravel::hash` (bcrypt) per code, ≥ 64 bits of code, invalidate on use. Verify only
 against the account's own few codes, and only when the input looks like such a code.
 
-### 2.2 Inertia props stay in browser history (#6411)
+### 2.2 Inertia props stay in browser history
 
 `clear_history()` only drops keys of **encrypted** entries; without `encrypt_history(true)` it does nothing, and
 "Back" after logout shows the old props (e.g. a 2FA secret). One-time secrets go into `inertia::flash`, which is not
@@ -89,14 +89,14 @@ See `laravel-rust-inertia`.
 
 ## 3. One check, one path
 
-### 3.1 A convenience rule next to your own throttled check bypasses it (#6430)
+### 3.1 A convenience rule next to your own throttled check bypasses it
 
 `#[validate(current_password)]` (0.1.4/0.1.5) only compares the hash — no throttle. If the app has its own throttled
 `current_password::confirm`, the framework rule must appear nowhere else (`rg 'current_password' src` after each
 change). Same for any second way to do a protected thing (two "you can't remove your own rights" checks that drift
 apart; a handler that saves directly while the action has the guard). A second path is a silent hole.
 
-### 3.2 A side path that replaces a verification step discards what was set before it (#6397)
+### 3.2 A side path that replaces a verification step discards what was set before it
 
 **Symptom:** an admin "activates" an unconfirmed self-registration → a stranger who registered that address logs in
 with the password they chose. The admin vouches for the address, not the password.
@@ -104,7 +104,7 @@ with the password they chose. The admin vouches for the address, not the passwor
 everything that could be set unverified before it — here: drop the registration password, mail a "set your password"
 link. Test the chain: attacker sets X → check done another way → is X still effective?
 
-### 3.3 Conditional writes go into the `WHERE`, not into an `if` before (#6401, #6403)
+### 3.3 Conditional writes go into the `WHERE`, not into an `if` before
 
 `if user.email_verified_at.is_none() { update!(user { … }) }` races with a parallel writer. Put every condition the
 write depends on into the UPDATE and evaluate the row count:
@@ -125,14 +125,14 @@ user.name = input.name; // the in-memory model is NOT updated by a query update 
 A green Rust race test (`tokio::join!` of two requests) proves nothing — the test app may serialise them. Prove a race
 with a row held by `SELECT … FOR UPDATE; SELECT pg_sleep(6);` in psql while two real requests run.
 
-### 3.4 A changed password hash is not a new password (#6510)
+### 3.4 A changed password hash is not a new password
 
 `auth.attempt` rehashes on login when the cost differs from `BCRYPT_ROUNDS` and saves the model. A listener on
 `Updated<User>` with `changes.has(User::password)` then "revokes tokens" on every such login. Put consequences of a
 password **change** (revoke tokens, end sessions) into the actions that set a new password, not on the field. Create
 test accounts with the app's cost factor, or the first login changes the state.
 
-### 3.5 `destroy_others` does nothing for file/redis sessions (#6419)
+### 3.5 `destroy_others` does nothing for file/redis sessions
 
 `SessionStore::destroy_others` has a no-op default; only `DatabaseStore` and `MemoryStore` override it (0.1.4/0.1.5).
 On file/redis only the password fingerprint protects — i.e. only on a password change. To end someone's sessions
@@ -142,7 +142,7 @@ which implementations actually override it.
 
 ## 4. Request data you can't trust
 
-### 4.1 `request.host()` falls back to `localhost` (#6405)
+### 4.1 `request.host()` falls back to `localhost`
 
 `origin()` takes X-Forwarded-Host → Host → URI authority, each only if valid, else `"localhost"`. A check "is this
 loopback?" lets an empty or broken `Host` (`""`, `"evil example.com"`, `"x:abc"`) through. For access decisions read
@@ -151,13 +151,13 @@ convenience accessor with a fallback (`ip`, `scheme`): read the fallback, test w
 The kernel strips `forwarded`/`x-forwarded-*` from untrusted peers before any middleware — "no proxy header" does not
 prove "no proxy".
 
-### 4.2 `request.uri()`/`path()` return the *original* URI (#6417)
+### 4.2 `request.uri()`/`path()` return the *original* URI
 
 After a middleware rewrites `request.uri_mut()`, the router matches the new path, but `uri()`, `path()`, `url()` still
 return axum's `OriginalUri`. Path checks before routing therefore see the client's path (good against bypasses); for
 the internal path read `into_http().uri()`. Test bypasses with raw requests through `into_router().oneshot(..)`.
 
-### 4.3 The test client always sends `Sec-Fetch-Site: same-origin` (#6457, #6285)
+### 4.3 The test client always sends `Sec-Fetch-Site: same-origin`
 
 Every write in a test passes `PreventRequestForgery` via the fetch-metadata path; the token path is never exercised.
 Test it explicitly with `.header("sec-fetch-site", "same-site")`. `X-XSRF-TOKEN` expects the **encrypted** cookie
@@ -177,11 +177,11 @@ below is a leak.
 404 — a hidden route that runs CSRF answers 419 where an unknown path answers 404 (seen: `DELETE`/`POST` on hidden
 tool routes → 419, unknown path → 404). Apps scaffolded before 0.1.5 must add this to their fallback.
 
-**The debug error page names the route (#6508):** the router picks the route before the `web` middleware runs; with
+**The debug error page names the route:** the router picks the route before the `web` middleware runs; with
 `APP_DEBUG=true` a 500 (panic in the gate, session store down) shows `Handler <crate>::…` and `URI /internal/path`,
 an unknown path shows `/{fallback}`. Never run `APP_DEBUG=true` where strangers can reach it.
 
-A route that should answer rejected callers exactly like an unknown path is hard to get right (#6409, #6413, #6508):
+A route that should answer rejected callers exactly like an unknown path is hard to get right:
 - Route middleware runs **after** the `web` group: `StartSession` already set `XSRF-TOKEN`/session cookies, CSRF
   already answered 419 to a POST. An `abort!(404)` there differs in headers.
 - Without an app fallback the framework answers non-GET with `Allow: GET,HEAD`; with an app fallback inside `web`,
@@ -196,7 +196,7 @@ against `/nothing`, with the same method, headers, cookies, cross-site included,
 
 ### 5.1 Reads that write
 
-`feature::all()` stores a default for every flag that has none yet (#6512, corrected) — a guest's `GET` then writes to
+`feature::all()` stores a default for every flag that has none yet — a guest's `GET` then writes to
 the `features` table and decides package switches nobody turned on. Writes on anonymous `GET` are a trap for
 caches, read replicas and anyone who assumes `GET` is safe. Keep it off guest paths
 (`laravel-rust-performance` §2.1).
@@ -204,20 +204,20 @@ caches, read replicas and anyone who assumes `GET` is safe. Keep it off guest pa
 ## 6. What ends up in logs
 
 - The default `MAIL_MAILER=log` writes `to`, `cc`, `subject`, `text` (and `html` at debug) as fields under
-  `laravel::mail`; the SMS log driver writes `to` and `text` (#6336). Redacted *spans* don't mean redacted *log
+  `laravel::mail`; the SMS log driver writes `to` and `text`. Redacted *spans* don't mean redacted *log
   lines* — check both. Never ship `log` mailer in production.
 - Framework error texts quote values: HTTP client status errors append the first 120 chars of the body, SES names
   recipients, redis may quote arguments; a handler error returned with `?` is logged in full under
-  `laravel::errors` (#6346, #6362). Masking one field is not enough — mask `laravel::errors` messages and `error`
+  `laravel::errors`. Masking one field is not enough — mask `laravel::errors` messages and `error`
   fields, keep `type`/`location`.
 - All framework sub-crates are `[lib] name = "laravel"`, so targets are `laravel::<module>` from the module path
   (`laravel-rust-events/src/broadcast.rs` → `laravel::broadcast`), not the package name; `log` records bridged into
-  tracing have target `"log"` with the real one in field `log.target` (#6356, #6335). Prove every target filter with
+  tracing have target `"log"` with the real one in field `log.target`. Prove every target filter with
   the real framework call, not a hand-written line.
 - A security filter must fail **closed** on unknown input; heuristics over build paths (`registry/src`, vendor, Nix,
-  Bazel, `--remap-path-prefix`) only reduce noise (#6345).
+  Bazel, `--remap-path-prefix`) only reduce noise.
 
-## 7. Admin and API tools that change accounts (#6476)
+## 7. Admin and API tools that change accounts
 
 - An admin tool (`users_update`) that also accepts the **caller's own** account becomes a takeover path with a stolen
   token: refuse password/e-mail changes for `user == me` there; own-account security stays behind the browser flow.
@@ -231,7 +231,7 @@ caches, read replicas and anyone who assumes `GET` is safe. Keep it off guest pa
 ## 8. Uploads
 
 `image::resize_to_fill(256, 256)` on a 500×1 PNG scales to 128 000×256 first: a 132-byte upload burns 12 s CPU and GBs
-of RAM; decoder pixel limits don't apply after decoding (#6291). Crop to the centred square (`crop_imm`) first, then
+of RAM; decoder pixel limits don't apply after decoding. Crop to the centred square (`crop_imm`) first, then
 `resize_exact`. Think about the cost *after* decoding, and test with real, valid images just over the limit — a faked
 header fails for the wrong reason.
 
@@ -251,3 +251,4 @@ header fails for the wrong reason.
 - [ ] No `feature::all()` (or other writes) on guest `GET`s.
 - [ ] No addresses, mail bodies or response bodies in collected logs.
 - [ ] Account-changing tools refuse the caller's own password/e-mail; policy before validation.
+- [ ] Code readable for people: domain names, short steps, framework forms, comments only for the why.
