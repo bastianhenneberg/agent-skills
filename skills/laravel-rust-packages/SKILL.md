@@ -150,6 +150,36 @@ providers.add(DevtoolsServiceProvider::new().with_gate(LoggedIn));
 ```
 Wrong: `if user.role == "super_admin"` inside a package; a package migration that adds roles; importing the app's `User`.
 
+## 9. Building and releasing a package
+
+Learnings from laravel-rust-permissions and laravel-rust-devtools (laravel-rust 0.1.4/0.1.5, memories #6273, #6434,
+#6448, #6468, #6513, #6514):
+
+- **Private types stay private:** `Inject<T>` in a `pub` handler pulls `T` into the public API ("type is more private
+  than the item"). Resolve inside the handler with `laravel::resolve::<T>().await?` and have the provider always
+  register an instance.
+- **The app's user type without generics everywhere:** a builder like `keep_for_self::<U>()` stores a fn pointer
+  `actor::<U>` that loads `request.user::<U>()` and returns only what the package needs (id, flags). Routes and
+  handlers stay non-generic.
+- **Measure the public API** without nightly: `RUSTC_BOOTSTRAP=1 RUSTDOCFLAGS="-Z unstable-options --output-format json"
+  cargo doc --no-deps`, then read the pub items from the JSON. When types go from `pub` to `pub(crate)`, delete
+  `#[cfg(test)]` getters only their own tests call, and move the behaviour docs that leave docs.rs.
+- **Install like a stranger** before a release: `~/.laravel/bin/laravel new --rust <probe>` (the Composer installer
+  has no `--rust`), own throwaway Postgres, follow the README word by word. The fresh scaffold has no `with_providers`
+  call yet — the README says it goes into the `Application::configure()` chain.
+- **"Nothing compiled into release":** build the probe app with `--release` and compare `grep -c -a -F '<text>'` on
+  release vs debug binaries (visible texts, header and cookie names). Symbol names like `laravel_rust_<pkg>` are not
+  package bytes; take probe strings from the middle of embedded files, not shared Tailwind boilerplate.
+- **Bundled frontend in the crate** needs a licence file of the bundled npm packages (Vite 8/Rolldown drops
+  `@license` comments) in `include`, and CI checks the checked-in `dist/` against a fresh build.
+- **Package + app together:** when the app needs a new package version, build both at once (app against the package
+  via `path`/`[patch.crates-io]`), review once, publish after green, then switch path → version. Code that only builds
+  against an unpublished package never goes into a tree others build from.
+- **Cut by concern like Laravel:** authentication (login, registration, reset, verification, 2FA — like Fortify) is
+  one package, authorisation (roles, permissions) another; 2FA reaches too deep into login to be its own package.
+- A test harness that runs one test in a child process must check "1 passed", not only the exit code — a typo in the
+  test name runs 0 tests and passes.
+
 ## Typical mistakes
 
 - Pages live in the app instead of the package → foreign apps get a core nobody can operate.
@@ -171,4 +201,6 @@ Wrong: `if user.role == "super_admin"` inside a package; a package migration tha
 - [ ] Who-may checks go through a trait/gate the app implements; no app roles or admin names in the package.
 - [ ] Texts de + en inside the package; props and keys treated as semver API.
 - [ ] README: six install steps + Weg 2 example.
+- [ ] No private type in a public signature; `i64` ids.
+- [ ] Installed like a stranger from the README; release binary checked; bundled licences shipped.
 - [ ] Any deviation from this skill has Bastian's yes and is listed here.
