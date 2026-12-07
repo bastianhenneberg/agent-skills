@@ -1,11 +1,11 @@
 ---
 name: laravel-rust-performance
-description: Measuring and keeping Laravel for Rust pages fast — query budgets per page, feature flag queries (and why feature::all writes defaults on guest requests), what a database cache store costs, per-request memoisation, N+1 that tracing hides, transaction spans, reading query counts from traces or Postgres logs, and reporting numbers for every step. Use when adding or reviewing a page, shared props, middleware, a list, a cache or rate limit, or when asked for query counts, response times or bundle sizes.
+description: Measuring and keeping Laravel for Rust pages fast — query budgets per page, feature flag queries (and why feature::all writes defaults on guest requests), what a database cache store costs, per-request memoisation, N+1 that tracing hides, "repeated" statements that read different rows, transaction spans, the database queue's index, reading query counts from traces or Postgres logs, and reporting numbers for every step. Use when adding or reviewing a page, shared props, middleware, a list, a cache or rate limit, a queue, or when asked for query counts, response times or bundle sizes.
 ---
 
 # Laravel Rust: performance from the start
 
-Checked against **laravel-rust 0.1.5**. The starter skills already say: eager load (`.with`), `with_count`, chunk,
+Checked against **laravel-rust 0.2.0**. The starter skills already say: eager load (`.with`), `with_count`, chunk,
 paginate with a fixed `order_by`, slow side effects into jobs. This skill adds how to **measure** and the traps we hit.
 
 ## 1. Every step reports numbers
@@ -24,7 +24,7 @@ per page. Values are memoised per request, but per flag; same SQL text, differen
 batches *scopes* of one flag; `laravel::feature::all().await?` reads **all** app-wide flags with one `get_many` and
 fills the memo — three checks: 3 queries → 1.
 
-**But `all()` settles every registered app-wide flag** (laravel-rust-feature 0.1.5, `check::values` → `settle`): each
+**But `all()` settles every registered app-wide flag** (laravel-rust-feature 0.1.5 and 0.2.0, `check::settle`): each
 flag without a stored value gets its default resolved **and written** to the `features` table — also flags of
 packages the page never asks about. Called in `HandleInertiaRequests::share`, a guest's `GET` writes rows, and every
 new package flag is decided on the first anonymous request instead of by whoever switches it.
@@ -33,6 +33,15 @@ new package flag is decided on the first anonymous request instead of by whoever
 is authenticated and the flags are known to be stored (e.g. a super-admin page listing all switches), or store the
 defaults deliberately (migration/seeder/console) first. Otherwise accept one query per flag the page really checks,
 or memoise the few flags the layout needs with `#[laravel::once]`.
+
+A working pattern for web pages: a first web middleware that takes `Auth<User>` and calls `feature::all()` only when
+`auth.user().await?` is `Some` — guests keep reading flag by flag.
+
+**Bearer-token endpoints are guests at middleware time.** An endpoint that checks its token inside the handler (MCP,
+a JSON API) runs group middleware *before* that check. `feature::all()` in such middleware runs for every
+unauthenticated or wrong-token `POST` too, and on a fresh installation writes the default of every flag — not only
+the one the endpoint reads. Either accept that consciously (one write per flag per installation, defaults only), call
+it only when an `Authorization` header is present, or load the flags after authentication.
 
 ### 2.2 A database cache store costs queries
 
@@ -60,13 +69,24 @@ never pays for it.
 - **Postgres log:** sqlx uses prepared statements, so the log shows `LOG:  execute sqlx_s_N: …`, not `statement:`.
   Grep `-E "LOG:  (execute|statement)"`, and only on a database you own (`ALTER DATABASE … SET log_statement='all'`,
   reset afterwards).
+- **Index decisions:** `EXPLAIN (ANALYZE, BUFFERS)` the framework's real query on a throwaway database
+  (`CREATE DATABASE <name>`, drop it afterwards) with a realistic shape of data, before and after.
 
-## 4. What hides an N+1
+## 4. What hides an N+1 — and what only looks like one
 
 - The framework writes `db.query.text` also for BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE. Counting "repeated
   statements" by text then flags every second transaction; drop boundary spans first.
 - `#[tracing::instrument]` on a function called in a loop gives each call its own span; a detector keyed on "same
   SELECT under the same parent" misses the classic N+1. Key on grandparent + parent span name + statement.
+- **"Repeated" by text is not a duplicate when the bindings differ.** A developer-tools warning such as "1 repeated
+  statement" counts identical SQL text; listeners don't see bound values (they're `None` unless bound visibly). On an
+  edit page of another account the same text legitimately runs twice for two different rows:
+  `select "users".* … where "users"."id" = $1` for the signed-in user (auth) and for the route-bound one, or a
+  permission-holdings query for the actor (a permission middleware, which runs before route binding) and for the
+  edited account. Both rows are needed; merging would mean the middleware knowing the route's record. **Rule:** before
+  "fixing" a repeated statement, find out which call sites run it and for which row; only the same row read twice is a
+  duplicate. Feature flags read one by one are the same case (§2.1). Report the count honestly, before = after, with
+  the reason.
 
 ## 5. Server work off the request path
 
@@ -75,6 +95,12 @@ never pays for it.
 - Image uploads: crop before resize (`crop_imm` then `resize_exact`); `resize_to_fill` on extreme aspect ratios is a
   CPU/RAM bomb (`laravel-rust-security` §8).
 - Use `laravel::task::spawn` for in-process concurrency, not `tokio::spawn` — the latter loses the request context.
+- **Database queue: index `jobs (queue, id)`.** The worker asks for the oldest available jobs of one queue
+  (`WHERE queue = $1 AND (available…) ORDER BY id LIMIT 5`). With the old index on `queue` alone, Postgres walks the
+  primary key and skips every other queue's rows: a small queue behind 198 000 waiting jobs of another took 21.5 ms per
+  poll, with `(queue, id)` 0.07 ms; the big queue stays at ~0.06 ms either way. `queue::tables!` builds the new index
+  since 0.2; databases created before need a migration that swaps it (guarded by `has_index`, see
+  `laravel-rust-project-setup` §6).
 
 ## 6. Frontend
 
@@ -85,8 +111,10 @@ chunk size and gzip size.
 ## Review checklist
 
 - [ ] Query count, response time, bundle size reported for every changed page.
-- [ ] Budget test per page; no N+1 (`.with`, `with_count`, `#[laravel::once]`); no `feature::all()` on guest requests.
+- [ ] Budget test per page; no N+1 (`.with`, `with_count`, `#[laravel::once]`); no `feature::all()` on guest requests
+      — including middleware of token-checked endpoints, which runs before the token check.
+- [ ] A "repeated statement" warning traced to its call sites and rows before anything is merged.
 - [ ] Index in the migration for every new filter/sort; `EXPLAIN` for scans.
 - [ ] Database-cache costs of rate limits counted.
-- [ ] Slow side effects in jobs, bounded in total.
+- [ ] Slow side effects in jobs, bounded in total; database queue indexed on `(queue, id)`.
 - [ ] Code readable for people: domain names, short steps, framework forms, comments only for the why.

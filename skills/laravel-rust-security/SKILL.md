@@ -1,11 +1,11 @@
 ---
 name: laravel-rust-security
-description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, no lockout), second-factor and recovery-code storage, password checks that skip the throttle, host/IP fallbacks, hiding routes "like an unknown path", side paths that skip a verification step, password-field listeners, ending other sessions, secrets in logs and error texts, admin tools that touch the caller's own account. Use when building or reviewing login, registration, password reset, 2FA, rate limiting, access gates, admin/MCP tools that change accounts, or anything that logs request or mail data.
+description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, no lockout), second-factor and recovery-code storage, password checks that skip the throttle, host/IP fallbacks, hiding routes "like an unknown path", side paths that skip a verification step, password-field listeners, ending other sessions, secrets in logs and error texts, admin tools that touch the caller's own account, look-alike names (Unicode confusables), security headers and a strict nonce CSP with Inertia/Radix/Sonner/Vite (laravel-rust-security-headers), proving "no CSP violation" and CSP reports. Use when building or reviewing login, registration, password reset, 2FA, rate limiting, access gates, admin/MCP tools that change accounts, unique names people choose from, response headers/CSP/HSTS/CSP reports, or anything that logs request or mail data.
 ---
 
 # Laravel Rust: security traps
 
-Checked against **laravel-rust 0.1.5** unless a rule names another version.
+Checked against **laravel-rust 0.2.0** unless a rule names another version.
 The framework skill `auth-and-authorization` stays the base; this skill adds what it misses.
 
 Before building anything new in this area, read the standard first (NIST SP 800-63B, OWASP ASVS/Cheat Sheets, RFCs)
@@ -31,9 +31,10 @@ a fixed window.
 
 ### 1.2 Count the attempt *before* a slow check — the docs' `check`/`hit` login pattern is bypassable
 
-**Contradiction:** `rate-limiting.md` ("Counting only some attempts") shows a login with `check` → verify password →
-`hit` on failure. **Symptom:** sequentially the lock works after 5 tries; 20 parallel requests all get "wrong
-password". **Cause:** `check` only reads; bcrypt takes ~1 s, and every request in that window sees a free counter.
+**Contradiction:** `rate-limiting.md` ("Counting only some attempts", still so in 0.2.0) shows a login with `check` →
+verify password → `hit` on failure. **Symptom:** sequentially the lock works after 5 tries; 20 parallel requests all
+get "wrong password". **Cause:** `check` only reads; bcrypt takes ~1 s, and every request in that window sees a free
+counter.
 
 ```rust
 // right — counted atomically before bcrypt; cleared on success
@@ -60,6 +61,10 @@ OWASP ASVS 5.0 6.3.5 (notify on partially successful authentication).
    the ceiling, unlock via password reset or an admin.
 3. **Notice** — mail the owner after a few failures ("someone knows your password"), at most once per hour.
 
+The same applies to the password itself: a key of `email|ip` alone lets a botnet try one account from many addresses
+without end. Add a per-account limit (and a daily ceiling, NIST: ≤ 100 failures) next to the per-IP one; slow down
+instead of hard-locking, so nobody can lock strangers out.
+
 ### 1.4 The bucket counter lives in the cache store
 
 - Keys are stored hashed (`rate_limit:<hex of the first 16 bytes of SHA-256(key)>`, value = TAT in ns); a `LIKE` on
@@ -67,6 +72,11 @@ OWASP ASVS 5.0 6.3.5 (notify on partially successful authentication).
   (that resets other users' limits too).
 - With `CACHE_STORE=database`, `check` costs 1 query and `attempt`/`hit` 2; memory-cache tests under-count this.
 - Inside a `db::transaction` the cache store joins the transaction: a hit in a rolled-back transaction never counted.
+  So a counted check (password, code) never runs inside the transaction it guards: the wrong password fails the
+  transaction, and the rollback takes its own hit with it, which allows unlimited guessing. Check it before the transaction. If
+  the transaction finds, under its lock, that a password is needed after all and none was checked, refuse there
+  without checking one (the client sends it again). Check a password that was sent along up front in any case, so
+  a client that sent it isn't asked twice (laravel-rust-permissions 0.2.1, role routes).
 
 ## 2. Secrets at rest
 
@@ -91,10 +101,10 @@ See `laravel-rust-inertia`.
 
 ### 3.1 A convenience rule next to your own throttled check bypasses it
 
-`#[validate(current_password)]` (0.1.4/0.1.5) only compares the hash — no throttle. If the app has its own throttled
-`current_password::confirm`, the framework rule must appear nowhere else (`rg 'current_password' src` after each
-change). Same for any second way to do a protected thing (two "you can't remove your own rights" checks that drift
-apart; a handler that saves directly while the action has the guard). A second path is a silent hole.
+`#[validate(current_password)]` (0.1.4 to 0.2.0) only compares the hash — no throttle. If the app has its own
+throttled `current_password::confirm`, the framework rule must appear nowhere else (`rg 'current_password' src` after
+each change). Same for any second way to do a protected thing (two "you can't remove your own rights" checks that
+drift apart; a handler that saves directly while the action has the guard). A second path is a silent hole.
 
 ### 3.2 A side path that replaces a verification step discards what was set before it
 
@@ -134,11 +144,35 @@ test accounts with the app's cost factor, or the first login changes the state.
 
 ### 3.5 `destroy_others` does nothing for file/redis sessions
 
-`SessionStore::destroy_others` has a no-op default; only `DatabaseStore` and `MemoryStore` override it (0.1.4/0.1.5).
-On file/redis only the password fingerprint protects — i.e. only on a password change. To end someone's sessions
-without a password change (admin 2FA reset), delete by `user_id` yourself, and refuse with a clear error on a driver
-other than `database` instead of silently leaving sessions alive. Before relying on a framework default method, check
-which implementations actually override it.
+`SessionStore::destroy_others` has a no-op default; only `DatabaseStore` and `MemoryStore` override it (0.1.4 to
+0.2.0). On file/redis only the password fingerprint protects — i.e. only on a password change. To end someone's
+sessions without a password change (admin 2FA reset), delete by `user_id` yourself, and refuse with a clear error on a
+driver other than `database` instead of silently leaving sessions alive. Before relying on a framework default
+method, check which implementations actually override it.
+
+### 3.6 Who a request is belongs to the request, not to its context
+
+**Symptom:** an API-token package noted the request's token as `context::add("api_token_id", id)` and answered
+`current_token()` from it. A queued job starts with the values of the code that dispatched it (`docs/context.md`,
+"Adding to the context"), so in a job dispatched from a token request `current_token()` still named the token, and any
+code that wrote the same key into the context decided what `CurrentToken` held (0.2.0).
+**Rule:** context values are for log lines. An authentication fact (which token, which acting user, which abilities)
+lives in request-local state that a job never starts with. `Context::local` is internal (the `Internals` trait isn't
+exported); use a `#[laravel::once]` slot, which is remembered per request and empty in every job:
+
+```rust
+/// The token the request was let in with, for this request alone.
+#[laravel::once]
+async fn let_in() -> Arc<Mutex<Option<ApiToken>>> {
+    Arc::default()
+}
+
+// in the guard, after the token works:
+laravel::context::add("api_token_id", token.id); // for the logs only
+*let_in().await.lock().unwrap_or_else(PoisonError::into_inner) = Some(token.clone());
+```
+Test both ends: a job (`dispatch_sync`) from a request let in by a token finds none, and a value written into the
+context under the old key lets nothing in. Counter-proof: reading from the context again turns both red.
 
 ## 4. Request data you can't trust
 
@@ -149,7 +183,24 @@ loopback?" lets an empty or broken `Host` (`""`, `"evil example.com"`, `"x:abc"`
 the raw `Host` header (or URI authority on HTTP/2) yourself; missing or invalid → foreign. Same caution for any
 convenience accessor with a fallback (`ip`, `scheme`): read the fallback, test with empty and invalid values.
 The kernel strips `forwarded`/`x-forwarded-*` from untrusted peers before any middleware — "no proxy header" does not
-prove "no proxy".
+prove "no proxy". List your proxies explicitly in `trust_proxies`; versions before 0.1.6 had a security bug with
+`trust_proxies("*")` — never run those.
+
+### 4.1a The trusted-proxy list belongs to the installation, not the code
+
+**Symptom:** with the app's Docker network inside `172.16.0.0/12`, a login with `X-Forwarded-For: 6.6.6.6` stores
+`6.6.6.6` as the session IP, and 8 wrong passwords with a changing `X-Forwarded-For` all pass the 5/min `email|ip`
+throttle. The same app in a `192.168.16.0/20` network (Docker's pool once 172.17–31 are taken) stores the proxy's IP
+for every user.
+**Cause:** `trust_proxies(["127.0.0.1", "172.16.0.0/12"])` hard-coded. Everything in that range may name the client:
+other containers on the host, machines in a cloud VPC (AWS's default VPC is 172.31/16), a port Docker's userland
+proxy forwards from the gateway. When the real proxy falls outside the list, everyone shares its IP: an attacker locks
+one chosen account out with 5 tries a minute, and per-IP limits (password reset) become global. The right-to-left
+`X-Forwarded-For` walk itself is correct; only the list is wrong.
+**Rule:** read the trusted proxies per installation from the environment (e.g. `TRUSTED_PROXIES`, default
+`127.0.0.1`) with `try_trust_proxies`, so a typo is an error, not a panic. Never trust a private /12 or /8 wholesale.
+Probe every IP-keyed throttle twice: a spoofed `X-Forwarded-For` from inside the trusted range, and a real proxy
+outside it (check `sessions.ip_address`).
 
 ### 4.2 `request.uri()`/`path()` return the *original* URI
 
@@ -165,6 +216,12 @@ value, URL-decoded — the test client's `response.cookie()` returns the decrypt
 Real browsers over HTTPS rarely see a 419 at all; an expired session redirects silently to login. Secure cookies are
 not stored by curl over plain http: probe over HTTPS before calling a 419 a finding.
 
+### 4.4 `Redirect::back()` follows the raw `Referer`
+
+`Redirect::back()` uses the `Referer` header unchecked (0.1.5 to 0.2.0), then the session's previous URL. Behind
+`PreventRequestForgery` only same-origin writes reach it, so it is not exploitable there — but never call `back()`
+from a `GET` handler or a CSRF-exempt route; redirect to a named route instead.
+
 ## 5. "Like a path that doesn't exist"
 
 **A 404 protects nothing by itself.** It only hides that something exists; the real protection is the check behind
@@ -172,10 +229,10 @@ it (auth, policy, gate). Use 404 where existence must not leak (other tenants' r
 developer tools), but never instead of authorisation — and if you promise "indistinguishable", every difference
 below is a leak.
 
-**The unknown-path answer depends on the fallback (starter 0.1.5, laravel/rust#96):** the web fallback is registered
-`.without_middleware::<PreventRequestForgery>()`. Before, a POST to an unknown URL got 419 "Page Expired" instead of
-404 — a hidden route that runs CSRF answers 419 where an unknown path answers 404 (seen: `DELETE`/`POST` on hidden
-tool routes → 419, unknown path → 404). Apps scaffolded before 0.1.5 must add this to their fallback.
+**The unknown-path answer depends on the fallback (starter since 0.1.5, laravel/rust#96):** the web fallback is
+registered `.without_middleware::<PreventRequestForgery>()`. Before, a POST to an unknown URL got 419 "Page Expired"
+instead of 404 — a hidden route that runs CSRF answers 419 where an unknown path answers 404 (seen: `DELETE`/`POST` on
+hidden tool routes → 419, unknown path → 404). Apps scaffolded before 0.1.5 must add this to their fallback.
 
 **The debug error page names the route:** the router picks the route before the `web` middleware runs; with
 `APP_DEBUG=true` a 500 (panic in the gate, session store down) shows `Handler <crate>::…` and `URI /internal/path`,
@@ -216,6 +273,9 @@ caches, read replicas and anyone who assumes `GET` is safe. Keep it off guest pa
   the real framework call, not a hand-written line.
 - A security filter must fail **closed** on unknown input; heuristics over build paths (`registry/src`, vendor, Nix,
   Bazel, `--remap-path-prefix`) only reduce noise.
+- Request lines log at `info` only with `APP_ENV=local`, at `debug` otherwise — but the reverse proxy's access log
+  still records every path. Tokens in the path (`/reset-password/{token}`) land there; shorten that log for such
+  routes.
 
 ## 7. Admin and API tools that change accounts
 
@@ -228,6 +288,67 @@ caches, read replicas and anyone who assumes `GET` is safe. Keep it off guest pa
   map the constraint error to a field error.
 - Check policy and record **before** validating input, so a denied caller learns nothing from validation errors.
 
+### 7.1 `Valid<T>` runs before an `authorize` in the handler body
+
+**Symptom:** a record hidden from the caller answers 404 to valid input, but an empty form gets 302 back with field
+errors (422 for JSON). A missing id answers 404 either way, so counting ids reveals every hidden record. A test that
+only sends valid input stays green. (Seen on 0.1.5, fixed and re-checked on 0.2.0.)
+**Cause:** extractors run before the handler body. Route-model binding 404s only for a missing row; then
+`Valid<T>` validates; only then does `me.authorize(Policy::update, &record)` in the first line run.
+**Rule:** for anything that must look "not found", the policy has to run before the rules. Two ways, both in the
+framework docs:
+
+1. **Policy on the input type** (`validation.md`, "Authorizing with a policy") — when the type belongs to this route
+   alone:
+
+   ```rust
+   #[laravel::input]
+   #[validate(authorize(ServiceAccountPolicy::update, route("service_account")))]
+   pub struct ChangedServiceAccount { /* … */ }
+   ```
+
+2. **Validate in the handler, after the checks** (`validation.md`, "Validating in a handler") — when the input type is
+   shared with another route (own token vs. someone else's), instead of copying it into a second type. Take `Request`
+   instead of `Valid<T>`; `?` on `request.validate()` gives the same redirect-back with errors and old input (422 for
+   JSON):
+
+   ```rust
+   pub async fn store(
+       Authenticated(me): Authenticated<User>,
+       account: ServiceAccount,
+       request: Request,
+   ) -> laravel::Result<Redirect> {
+       me.authorize(ServiceAccountPolicy::update, &account).await?;
+       laravel::abort_unless(me.may_use_mcp().await?, 403)?;
+       let input: NewMcpToken = request.validate().await?;
+       // …
+   }
+   ```
+
+MCP tools: load and authorise the record before `arguments::<T>(input)`. Probe: compare *hidden + invalid input* with
+*missing id + invalid input*, not just valid input, and do a counter-proof (move `validate` back above `authorize`;
+the probe must turn red).
+
+### 7.2 Names people pick from a list: look-alikes are taken too
+
+**Symptom:** a role "Аdmin" with a Cyrillic "А" next to "Admin"; whoever gives roles can't tell them apart and gives
+the wrong one. A `unique` rule or index compares bytes and lets it through.
+**Standard:** Unicode Technical Standard #39, §4 Confusable Detection: X and Y are confusable when
+`skeleton(X) == skeleton(Y)`. Stored skeletons have to be computed again whenever the Unicode data changes.
+**Rule:**
+- Compare skeletons with the `unicode-security` crate (unicode-rs, the crate rustc's `confusable_idents` lint uses),
+  in memory against the other names, not as a stored column. Equal names have equal skeletons, so one check covers
+  both; answer with the same "taken" error.
+- Read and write under one lock, or two saves at the same moment both pass: on PostgreSQL run
+  `db::query!("SELECT pg_advisory_xact_lock({KEY})").statement()` first in the transaction that compares and writes
+  (branch on `db::default_connection()?.driver() == Driver::Postgres` in a package). MySQL and MariaDB have no lock
+  that ends with the transaction; say so in the README.
+- Test both ways: Cyrillic/Greek letters, a zero width joiner and "rn" for "m" refused; another case ("admin") and a
+  longer name ("Admins") accepted. Prove the lock by the order of the recorded statements (`db::listen`), with a
+  counter-proof that removes it.
+
+(laravel-rust-permissions 0.2.2 on laravel-rust 0.2.0.)
+
 ## 8. Uploads
 
 `image::resize_to_fill(256, 256)` on a 500×1 PNG scales to 128 000×256 first: a 132-byte upload burns 12 s CPU and GBs
@@ -235,20 +356,182 @@ of RAM; decoder pixel limits don't apply after decoding. Crop to the centred squ
 `resize_exact`. Think about the cost *after* decoding, and test with real, valid images just over the limit — a faked
 header fails for the wrong reason.
 
+## 9. Response headers and a strict CSP
+
+**Use the package:** `laravel-rust-security-headers` (crates.io, 0.1.0 on laravel-rust 0.2.0) sends everything below
+from one provider: nonce CSP for scripts and styles without `'unsafe-inline'`, HSTS (HTTPS only, never `local`),
+Referrer-/Permissions-Policy, COOP, CORP, `frame-ancestors` + `X-Frame-Options`, `no-store` on the `web` group,
+report-only and a report route. Apps register `SecurityHeadersServiceProvider` and wire the frontend as in 9.3; they
+don't write their own header middleware. The traps below are what the package and its first app (05.12.2026) ran
+into, so they still apply to reviews and to anything outside the package.
+
+### 9.1 The framework sets only two headers
+
+`SecurityHeaders` (global) adds `X-Frame-Options: SAMEORIGIN` and `X-Content-Type-Options: nosniff` — nothing else,
+in 0.1.5 **and** 0.2.0. No CSP, HSTS, `Referrer-Policy`, `Permissions-Policy`, COOP/CORP, no `Cache-Control` on HTML.
+Two answers never reach any middleware and carry none of an app's headers: the health route (`/up`), and — outside
+`APP_ENV=local` — the framework's `400` for an unknown `Host`. Measure the real response (`curl -skD - <url>`) on a
+page, an Inertia XHR (`X-Inertia: true`), a JSON error, a 404 and a static file, and check which headers the proxy
+adds — usually none.
+
+### 9.2 HSTS belongs in the app (or a shared package), not in the proxy config
+
+One way for every app, whatever runs in front (Caddy, nginx, a PaaS), testable in a feature test. Send it only when
+the request was HTTPS (`request.is_secure()`, which honours `X-Forwarded-Proto` only from `trust_proxies`) and never
+with `APP_ENV=local`; make `max-age`, `includeSubDomains` and `preload` configurable (preload off by default). The
+proxy then only terminates TLS and sets **no** security headers of its own, or they arrive twice and may contradict.
+The CSP can't live in the proxy anyway: its nonce changes per request and has to reach the template.
+
+### 9.3 A nonce CSP works without `'unsafe-inline'` — for scripts and styles
+
+Framework building blocks (0.1.5 and 0.2.0): `view::use_csp_nonce(&nonce)` per request in a middleware; `vite(..)`,
+`vite_react_refresh()` and the dev reload script then render `nonce="…"` themselves; templates read
+`{{ csp_nonce() }}`. Inertia v3 page data is `<script data-page type="application/json">`, which is never executed
+and needs no nonce.
+
+**One tag for the frontend:** `<meta property="csp-nonce" nonce="{{ csp_nonce() }}">` in the root template. Vite reads
+exactly this tag (its `nonce` **property**) for the `modulepreload` links of lazy pages and for the styles its dev
+server injects — no `html.cspNonce` needed. Read it in `app.tsx` as `document.querySelector<HTMLMetaElement>(
+'meta[property="csp-nonce"]')?.nonce`: browsers hide the attribute after load, `getAttribute('nonce')` is `""`. Don't
+put the nonce in a `content` attribute, where any script on the page can read it.
+
+| Source of inline code | Behaviour | Fix |
+|---|---|---|
+| Theme script in the root template (dark mode before paint) | inline `<script>` | `<script nonce="{{ csp_nonce() }}">` |
+| Inertia v3 progress bar / dialog | inserts `<style>`; reads `nonce` from its config | `createInertiaApp({ nonce, … })` with the meta tag's nonce |
+| Radix / shadcn (`react-remove-scroll` → `react-style-singleton`) | inserts `<style>` via `get-nonce` | `setNonce(nonce ?? '')` from `get-nonce` once in `app.tsx` (already in the tree through Radix) |
+| **Sonner 2.x** (toasts) | `__insertCSS` appends an **empty** `<style>` without a nonce, then fills it | allow both texts by hash in `style-src`: Sonner's CSS **and** the empty string (`47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=`); the browser checks the element twice. A Vitest test computes both from `node_modules/sonner` and fails on an update |
+| Vite dev server (HMR styles) | inserts `<style>` | nothing more — reads the meta tag above; dev origin in `img-src`/`font-src`/`connect-src`, its `ws(s):` origin in `connect-src` only |
+| React `style={{…}}` | set through CSSOM | not affected by CSP |
+
+Why not the obvious Sonner fixes: `import 'sonner/dist/styles.css'` still leaves the blocked runtime `<style>` — a
+violation in every page's console and a report per page view; rewriting Sonner's code with a build plugin changes
+third-party code (rejected on review, 05.12.2026). The hash allows exactly that text and nothing else; `'unsafe-hashes'`
+stays out, so `style=` attributes remain blocked.
+
+Policy: `default-src 'self'; script-src 'nonce-X' 'strict-dynamic'; style-src 'self' 'nonce-X' 'sha256-…';
+img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self';
+frame-ancestors 'none'`, plus `upgrade-insecure-requests` on HTTPS. Roll out as `Content-Security-Policy-Report-Only`
+first.
+
+**Rule:** before writing `'unsafe-inline'`, grep `node_modules/<lib>/dist` for `createElement('style')`, `nonce` and
+`textContent`/`innerHTML` after `appendChild`: most libraries take a nonce or ship their CSS as a file; one that
+fills an element after inserting it needs the empty-string hash too.
+
+### 9.4 Proving "no CSP violation" in a browser
+
+- **agent-browser's console shows no CSP violations;** don't rely on any console capture. Collect them with an init script
+  (`document.addEventListener('securitypolicyviolation', …)` into `window.__violations`, read after each page) and CDP
+  `Log.enable` → `Log.entryAdded`. Report-only violations fire the same event.
+- **Positive control first:** inject `<style>` without a nonce on one page; the listener must report `style-src-elem`
+  and the style must not apply. A run without that control proves nothing.
+- Exercise what inserts code at run time: a toast, a Radix dialog/menu (on mobile the sidebar `Sheet`), an Inertia
+  navigation, a lazily loaded page; all pages × desktop/1170×2532 × de/en × light/dark, in dev mode **and** with built
+  assets.
+- **`Permissions-Policy` with a feature the browser doesn't know** logs "Unrecognized feature" on every page:
+  Chromium on Linux knows neither `bluetooth` nor `web-share`. List only features Chromium knows on every platform.
+- Log in once and hand the session cookies to the other contexts: a login per combination (8 per run) trips the
+  login throttle within two runs.
+
+### 9.5 Violation reports
+
+- **Chromium sends to `report-to` only over HTTPS, and once `report-to` is in the policy it ignores `report-uri`.**
+  Over plain HTTP (dev stacks, `http://localhost`) no report arrives at all. Name `report-uri` always and add
+  `report-to` + `Reporting-Endpoints` only on HTTPS.
+- **Playwright's headless shell never sends Reporting API reports** (not even over HTTPS after 70 s); the full
+  Chromium (`executablePath: '/usr/bin/chromium'`) delivers within seconds. Don't call `report-to` broken from a
+  headless-shell test.
+- A route in the `api` group gets its prefix: `/csp-reports` is `/api/csp-reports` unless the app sets
+  `api_prefix("")`.
+- Paths hold secrets (`/reset-password/{token}`): log only the first path segment of the page and only the origin of
+  a blocked URL; cap body size and rate.
+- A route that sends its **own** `Content-Security-Policy-Report-Only` (to try a new policy) counts as having its own
+  policy and gets no enforced one from the package; set both on such a route.
+
+### 9.6 Rating and cost
+
+- MDN HTTP Observatory (`@mdn/mdn-http-observatory`, CLI) runs against a local stack: a hostname with TLD that
+  resolves to loopback (`sh-e2e.localtest.me`), ports 80/443 on `127.0.0.1` and `::1`, port 80 redirecting to HTTPS
+  like the production proxy, a self-made CA trusted via `NODE_EXTRA_CA_CERTS` — and call `src/scan.js` directly,
+  because the `bin` wrapper overwrites `NODE_EXTRA_CA_CERTS`. Its postinstall (HSTS preload and TLD lists) is blocked
+  by npm's install-script approval; run `src/retrieve-hsts.js` and `src/retrieve-tld-list.js` by hand. Our first
+  app: A+, 140, 12/12.
+- Cost of the package's middleware: ~7.5 µs per request (release, `APP_DEBUG=false`), 0 queries; in debug mode it
+  reads Vite's `public/hot` per request (+~21 µs). Measure middleware cost in the test app against the same setup
+  without the provider, with `APP_DEBUG=false` — `for_testing` defaults to debug.
+
+### 9.7 Authenticated pages need `Cache-Control: no-store`
+
+Without it, admin lists and token overviews may stay in the browser or a shared cache (ASVS V14.3). The package's
+`NoStore` puts it on every `web` response that sets no `Cache-Control` of its own (redirects included, as they may
+carry a flashed secret); static files under `/build` stay cacheable. Test a page, a redirect and a guest 404.
+
+## 10. Passkeys (WebAuthn, webauthn-rs 0.6)
+
+Checked with **webauthn-rs 0.6.2** and laravel-rust-authentication 0.4.0.
+
+- **`start_passkey_registration` asks for `residentKey: "discouraged"`.** The browser then makes a credential the
+  authenticator doesn't keep: it works after the address is typed, never in the address field's suggestions or for
+  sign-in without an address. For passkeys that sign in alone, set `/publicKey/authenticatorSelection` to
+  `residentKey: "required"` and `requireResidentKey: true` in the options JSON before sending them; finishing the
+  registration doesn't look at that part. Found only in E2E: a virtual authenticator's `getCredentials` showed
+  `isResidentCredential: false`.
+- **The counter: store it, compare it in the `UPDATE`, never let 0 reset it.** Two sign-ins at once each pass the
+  crate's check against the counter they read; filter the update on `counter < new` and treat "no row updated" as a
+  clone. An answer with counter 0 (synced passkeys count nothing) needs `counter = 0` in the filter, or a stale copy
+  resets a counting key to 0. Store the registration's own counter, not 0; the crate keeps it (and the backup flags)
+  only in its stored JSON form (`cred.counter`, `cred.backup_eligible`) unless you enable `danger-credential-internals`.
+- **Bind the user handle to the account.** Find the stored passkey by credential id, then require that the handle the
+  answer carries belongs to that same account; a random UUID handle per account, never the user id.
+- **Throttle passkey sign-in per credential id and place, plus a budget per place.** A key of `""` makes one budget
+  for a whole office behind one IP: the seventh colleague at 8:00 gets "too many attempts". Use the answer's
+  credential id (cut to a fixed length) for the narrow budget and keep the wide per-IP one.
+- **Verify the signature before anything that writes on the account's behalf.** Logging "sign-in refused: account
+  deactivated" before `finish_…authentication` lets anyone with a credential id and handle fill the log without the
+  key.
+- **Removing a passkey ends what it signed in:** other sessions **and** remembered browsers ("stay signed in"); a
+  remember cookie signs a copied passkey's browser in again after its session is gone.
+- **"The last required factor stays" across rows needs a row lock.** Count and delete inside one transaction that
+  holds the account's passkey rows (`SELECT … FOR UPDATE`); two removals at once otherwise both see two passkeys.
+  The test app can't show it (one connection, testing §6): prove it live with two parallel `fetch` DELETEs from the
+  signed-in page, and a counter-proof binary without the lock (both answered 204, both passkeys gone).
+- **The challenge lives in the session.** It is taken once, expires (5 min) and is bound to its purpose and account;
+  a registration challenge must never sign in. Reading and removing it isn't atomic across two requests with the
+  same session cookie; the UI must not send twice.
+- **Recovery codes belong to the factor that is on.** An account with passkeys but no app needs codes too, shown and
+  renewable where the passkeys are, not under an app section that says "off".
+- `none` attestation, user verification `required`, RP ID and origin only from `APP_URL` (HTTPS with a domain name,
+  localhost while developing); refuse switching passkeys on when `APP_URL` can't have them.
+
 ## Review checklist
 
 - [ ] Every throttle around a slow check uses `attempt` before the check; a parallel test proves it.
+- [ ] No counted check (password, code) inside a transaction that rolls back when it fails.
 - [ ] Lock messages give rounded-up seconds; tests freeze time.
-- [ ] Guessable factors: rate **and** DB-counted ceiling **and** owner notice.
+- [ ] Guessable factors: rate **and** DB-counted ceiling **and** owner notice; login also limited per account.
 - [ ] Codes under 112 bits stored with a salted password hash.
 - [ ] No framework convenience rule beside the app's own guarded check; one path per protected action.
 - [ ] Side paths discard unverified state; conditional writes carry their condition in `WHERE`.
 - [ ] Password consequences live in actions, not field listeners.
 - [ ] Ending sessions checks the session driver.
-- [ ] No access decision on `host()`/`ip()` fallbacks.
+- [ ] Authentication facts live in request-local state (`#[laravel::once]` slot), never only in context values that
+      jobs inherit.
+- [ ] No access decision on `host()`/`ip()` fallbacks; trusted proxies per installation from the environment, no
+      private /12 or /8; no `Redirect::back()` outside CSRF-protected writes.
 - [ ] "Hidden" routes compared byte-for-byte with a real unknown path, debug on and off; fallback without CSRF.
 - [ ] 404 never stands in for an authorisation check; `APP_DEBUG` off wherever strangers reach the app.
 - [ ] No `feature::all()` (or other writes) on guest `GET`s.
 - [ ] No addresses, mail bodies or response bodies in collected logs.
 - [ ] Account-changing tools refuse the caller's own password/e-mail; policy before validation.
+- [ ] Routes that hide records: policy before the rules (authorize hook on the input type, or `request.validate()`
+      after `authorize`), probed with invalid input against a missing id.
+- [ ] Names people pick from a list (roles, teams, tenants) compared by UTS #39 skeleton, under a lock.
+- [ ] Response headers from `laravel-rust-security-headers`, measured live: HSTS (HTTPS only), nonce CSP without
+      `'unsafe-inline'`, `Referrer-Policy`, `Permissions-Policy` (only features Chromium knows), COOP, CORP,
+      `frame-ancestors`, `no-store`; `report-to` only over HTTPS.
+- [ ] "No CSP violation" proven with a `securitypolicyviolation` listener and a positive control, toasts, dialogs and
+      navigation included, dev and build.
+- [ ] Passkeys: `residentKey: "required"` for sign-in without an address; counter compared in the `UPDATE`, 0 never
+      resets it; handle bound to the account; throttle per credential id and per place; signature checked before
+      account-state logging; removal forgets remembered browsers; last-factor rule under a row lock.
 - [ ] Code readable for people: domain names, short steps, framework forms, comments only for the why.

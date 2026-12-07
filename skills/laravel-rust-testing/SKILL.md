@@ -1,11 +1,11 @@
 ---
 name: laravel-rust-testing
-description: What the framework's testing skill leaves out for Laravel for Rust apps — stale acting_as users, memoised feature flags, frozen time for rate limits, the test database and ignored .env, query budgets with db::listen, paths outside HTTP (console, jobs, MCP), counter-proofs (mutations) so a green test can fail, parallel tests for throttles, tracing subscribers, Vitest + React Testing Library setup, and proof standards for E2E checks. Use when writing or reviewing tests in tests/ or resources/js/tests/, setting up frontend tests, or deciding whether a check actually proves something.
+description: What the framework's testing skill leaves out for Laravel for Rust apps — stale acting_as users, memoised feature flags, frozen time for rate limits and calendar days, the test database and ignored .env, query budgets with db::listen, paths outside HTTP (console, jobs, MCP), counter-proofs (mutations) so a green test can fail, parallel tests for throttles and count limits, tracing subscribers, Vitest + React Testing Library setup, and proof standards for E2E checks (including a real MCP client and real touch on phones). Use when writing or reviewing tests in tests/ or resources/js/tests/, setting up frontend tests, or deciding whether a check actually proves something.
 ---
 
 # Laravel Rust: testing beyond the starter skill
 
-Checked against **laravel-rust 0.1.5**. Base: the framework skill `testing-laravel-rust-apps` (feature tests first,
+Checked against **laravel-rust 0.2.0**. Base: the framework skill `testing-laravel-rust-apps` (feature tests first,
 fakes, endpoint checklist).
 
 ## 1. A test proves something only if it can fail
@@ -15,8 +15,51 @@ The most common failure in our reviews was not a bug in code but a test that sta
 - **Counter-proof every protection:** remove the guard (throttle, policy, filter, limit) for a moment and watch the
   test go red. Back up the file first (`cp`), restore by copy — never `git checkout <file>` on a tree with other
   uncommitted work.
+- **Counter-proofs in a warm build cache need a fresh mtime.** Cargo rebuilds by modification time. A file restored
+  or copied in with an older mtime than the last build (a mutation run before, a cache kept per name) is taken as
+  unchanged, and the tests run the previous mutation's binary. Symptom: the *original* goes red with exactly the
+  failures of the last mutation. `touch` the mutated files before every `cargo test` of a series, and start each
+  series with an original run that must be green.
+- **A build cache copied from another folder doesn't rebuild your crate at all.** Mutants in copies (`gegen/m1`, …),
+  each with its own `CARGO_TARGET_DIR` warmed by `cp -a --reflink` from the original's target: the dep-info there
+  names the **original's** absolute source paths, cargo finds those unchanged and runs the original's tests. `touch`
+  on the mutant's files doesn't help, they aren't in the dep-info. Symptom: a mutant that should be caught stays
+  green, or only a flaky test goes red. Run `cargo clean -p <crate>` in every copied target before its first
+  `cargo test` (dependencies stay warm), and start the series with an unchanged copy that must be green. An
+  unexpectedly green mutant is first a suspect stale build.
+- **Two copies of one crate must not share a target or build dir either.** A worktree and its mutation copy with the
+  same `CARGO_TARGET_DIR`/`CARGO_BUILD_BUILD_DIR`: after a mutant ran in the copy, `cargo test` in the worktree ran
+  the mutant's build — a correct tree went red with the mutant's failures (and a just-written test failed for no
+  reason). Give every copy its own directories; when the real tree turns red right after a mutation series, `touch`
+  its sources and run again before reading anything into it.
+- **A guard enforced twice survives removing one copy.** Single use of a link checked by the lookup (`find` skips
+  spent rows), by the delete's row count, and by "the account no longer awaits it": removing any one leaves the test
+  green. That is defence in depth, not a weak test — but only a mutant that removes **all** copies proves the test
+  sees the property. Write down which single mutants stay green and why (one guard is the race guard between two
+  requests, which a sequential test can't reach). A single mutant that stays green for no such reason is a gap: add
+  the case (here: the account got its password some other way while the link was still open).
+- **A time limit can hide the old behaviour.** A test that proves "this no longer waits" must stay below every
+  timeout of the old code. A store whose writer barrier waited at most 2 s: with a backlog of 4 MiB the old code hit
+  the 2 s limit, returned with work still pending and passed the first case. With a backlog the writer clears in
+  ~0.2 s, the old code fails every time. Run the counter-proof and check *which* case goes red.
 - **A green mutation is a finding**, usually in the test: does the assertion hit exactly the spot? Does the value
   appear more than once in the output? Does the setup reach the mutated branch at all, or does an early return win?
+- **Mutate a rate limit's key, not only its number:** "n allowed, n+1 refused" with one token stays green when the
+  key becomes global (`"mcp"`) or per token (`mcp:{holder}:{token_id}`). Test the scope: two credentials of the same
+  holder share one budget, and another holder keeps its own.
+- **Polymorphic owners (`holder_type` + `holder_id`) need a case with equal ids.** A per-holder limit or list tested
+  with two users stays green when the `holder_type` filter is dropped, because users and service accounts live in
+  different tables and rarely share an id by chance. Create one kind, then the other **with the same id set when
+  creating** (`create!(ServiceAccount::factory() { id: user.id })`, `create!(Robot { id: user.id, name: "Importer" })`),
+  give one kind the full quota, and assert the other is unaffected. Never rely on two tables' sequences handing out
+  the same id: rollbacks don't reset sequences, so whether they match depends on which tests ran before — green
+  locally, red in CI (`left: 1, right: 5`). Counter-proof such a test by creating a few rows before it. Creating in a
+  loop until the ids match is order-independent too, but costs as many inserts as the sequences are apart.
+- **Assert the message the user sees, whole:** a check for a word you expect in it ("Sekunde") breaks on the real
+  text ("… in 12 s …") or, worse, passes on an unrelated message that happens to contain the word. Read the field
+  error from `response.session("errors")` or `assert_invalid_messages` and compare the full sentence in each language.
+- **A boundary needs a case on the boundary:** "kept for 365 days" tested at ±1 minute survives `lt` → `le`. Freeze
+  time and add the entry exactly at the cut-off when the edge matters.
 - **A test that guards configuration must run the path that reads it**: the app opens its DB connection only
   on the first query, so "boots on SQLite" plus `GET /up` proves nothing. Run `db::query!("SELECT 1")`.
 - **Don't fake the input of the thing under test**: a log-target filter tested with a hand-written
@@ -27,7 +70,16 @@ The most common failure in our reviews was not a bug in code but a test that sta
   the queries (§3), not on the answer.
 - **Source-scanning guard tests** need their own counter-proof for every pattern (`auth.attempt(`, `Auth::login(` …);
   one missing spelling lets the guard pass forever.
-- `cargo test` without `--no-fail-fast` stops after the first red test binary — counts look too small.
+- **Headers set more than once:** `assert_header` / `assert_header_contains` read only the **first** value. A response
+  with several `Vary` lines (`X-Inertia`, then `Accept-Language`, then `Cookie`) fails `assert_header_contains("vary",
+  "Accept-Language")` although the header is there. Collect all values:
+  `response.headers().get_all("vary").iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>()`.
+- **Requests with a header twice:** the test client's `.header()` replaces a header of the same name, so two
+  `Authorization` headers can't be sent through `app.post(..)`: the "refused" test then sends one and proves nothing.
+  Build the request as `axum::http::Request` with two `.header(..)` calls, wrap it with `Request::from_http(..)`, and
+  call the function that reads the header (a guard's `authenticate`, a small `sole_bearer_token`) directly.
+- `cargo test` without `--no-fail-fast` stops after the first red test binary — counts look too small, and a
+  mutation run can name the wrong test as its killer.
 - In Vitest `describe.each` multiplies tests; take counts from the reporter, not by counting `it(`.
 
 ## 2. Test-app state that surprises
@@ -53,22 +105,77 @@ The framework caches resolved flag values per "request"; in a test that is the w
 `Theme::current()` before a `PUT` keeps the old value afterwards. Check the effect over HTTP (`GET` +
 `assert_see_html` / Inertia prop) instead of reading the flag directly before the change.
 
+Tests also run on the **memory** feature store: no `features` row is written, so `db::table("features")` finds nothing
+to change. To test what happens to a stored value a hand or another version changed (it must fail closed, see
+`laravel-rust-packages` §3), give that test an app with `.with_envs([("FEATURE_STORE", "database")])` (the `features`
+table migrated), let a first request store the default, change the row with `db::table("features")`, and read the
+effect over HTTP.
+
 ### 2.3 Rate limits refill while the test runs
 
 GCRA buckets refill with elapsed time. Before "n allowed, n+1 refused" call `app.freeze_time()`; prove the refill
 with `app.travel(1.seconds())`. See `laravel-rust-security` §1.
 
-### 2.4 Followed redirects keep request headers
+Forgetting it shows up only under load: 30 per minute give a try back every 2 s, and when 31 requests with password
+hashing take longer, the last one gets 202 instead of 429 — green alone, red on a busy CI host. Find them all at
+once: every test with a request loop and a `429`/"wait" assertion but no `freeze`/`travel` (10 in one package).
+Prove the fix with a temporary `std::thread::sleep(3 s)` before the last request: red without the frozen clock,
+green with it.
+
+### 2.4 Followed redirects keep request headers — and an Inertia GET needs the asset version
 
 `follow_redirects()` re-sends headers: an `x-inertia` header without version gets 409 on the follow-up. Make the
 second request yourself with `with_cookies_from`. Assert a toast on the **target page**
 (`follow_redirects()` + `assert_inertia().flash("toast", json!(…))`), not in the session.
+
+The same 409 hits a **first** `GET` with `X-Inertia: true` whenever a Vite manifest gives the app an asset version:
+Inertia answers the version mismatch (full reload) before the handler or route-model binding runs. Such a test can be
+green on one machine and red in CI (`expected a redirect, got 409 Conflict`). Send the version like a real client,
+taken from a page it has open:
+
+```rust
+let list = app.get(route!(roles::index)?).acting_as(&admin).await.assert_inertia();
+let version = list.page().version.clone();
+app.get(route!(roles::edit, &gone)?)
+    .acting_as(&admin)
+    .header("X-Inertia", "true")
+    .header("X-Inertia-Version", &version)
+    .await
+    .assert_redirect_to(route!(roles::index)?);
+```
+POST/PUT/DELETE are not version-checked; only GET needs it.
 
 ### 2.5 CSRF is always passed in tests
 
 The test client sends `Sec-Fetch-Site: same-origin`, so the token path never runs. Provoke a 419 with
 `.header("sec-fetch-site", "cross-site")` (plus `x-inertia` for the Inertia branch); test the token path with
 `same-site`.
+
+**CSRF probes against the running app (E2E, pentest) are measured on the state, never on the status code.** An app
+that turns an Inertia 419 into a toast plus `Redirect::back()` answers a refused forgery with the same 303 as a
+successful save. Pick a target without side conditions (an appearance or locale switch, not a profile form that wants
+`current_password` for some fields), read the changed value after every probe, and run two positive controls in the
+same series: `Sec-Fetch-Site: same-origin` and the own `X-XSRF-TOKEN` must change it. Without the controls, "refused"
+can't be told from "target never reacts". The `XSRF-TOKEN` cookie is encrypted and only valid as `X-XSRF-TOKEN`
+header; sent as a form `_token` it always gets 419, so it is no positive control for the form path.
+
+### 2.6 Calendar days need a fixed clock
+
+Symptom: a test goes red only in the first minutes after midnight UTC (in CI at 00:01, green the rest of the day),
+e.g. "expected Inertia prop `actions` to have 2 items, but it has 0". Cause: the test creates rows at
+`laravel::now().minus(N.minutes())` and then filters by `from={today}` / `to={yesterday}`; shortly after midnight
+those rows already belong to the previous day. Rule: a test that compares calendar days (today, yesterday, month,
+date filters) pins the clock first; spans alone (61 s later, expires in 90 days) don't need it.
+
+```rust
+use laravel::time::civil::date;
+
+app.travel_to(date(2026, 12, 5).at(12, 0, 0, 0).in_tz("UTC")?);
+```
+`laravel::now()` and `laravel::time::today()` in the test body follow the test app's clock. Prove the day boundary
+with its own test at 00:05 UTC: rows at 00:02 and at 23:55 the day before, `from=today` returns only the first,
+`to=yesterday` only the second. Counter-proof: the unpinned test set to 00:05 fails with the original error. When
+searching for the pattern, look for `today`/`yesterday` or `from=`/`to=` in the same test as `now().minus(...)`.
 
 ## 3. Query budgets
 
@@ -89,20 +196,53 @@ pub fn count_queries() -> Arc<AtomicUsize> {
 - `QueryInfo` also reports BEGIN/COMMIT/ROLLBACK/SAVEPOINT — filter them when counting work inside transactions.
 - `acting_as` loads the user without SQL; what you count is middleware + handler.
 - Name the budget in the test (`a_page_costs_at_most_one_query_more`) so a new N+1 turns it red.
+- Exact budgets (`used != budget`) catch both a new query and a saving nobody wrote down; count the second visit, so
+  defaults a first visit stores don't count.
+- **Turn the session cleanup lottery off for every test app.** With `SESSION_DRIVER=database` the session middleware
+  deletes expired sessions on 2 in 100 requests (`config.session.lottery`, not settable by env), so a count that
+  compares two requests is off by one now and then. In the test app builder:
+  ```rust
+  // src/testing.rs, in configure()
+  .with_config(|config, _| config.session.lottery = Lottery::odds(0, 1))
+  ```
+  Don't loosen the budget instead. A test that needs the cleanup decides the draw itself (`Lottery::always_win()`
+  inside the app scope), which wins over the odds. Counter-proof: odds `(1, 2)` turn such a comparison red in a few
+  of ten runs.
+- **A `#[laravel::once]` is only proven by a case that asks twice.** If the budgeted page calls the memoised function
+  once (no filter set, no entry that needs it), removing `once` changes nothing and the budget stays green. Add the
+  case with the filter or data that makes several parts of the page ask, and counter-proof by removing `once`.
 - Memory cache in tests hides the queries a database cache costs in production (rate limits: 1–2 per check). Say
   so in the evidence. See `laravel-rust-performance`.
 
 ## 4. Paths outside HTTP need their own tests
 
-`laravel_localization::Scope` is a task-local set only by the `DetectLocale` middleware. In console commands, jobs,
-the scheduler or MCP calls `trans()` returns the raw key — the mail sent from the console had
+`laravel_rust_localization::Scope` is a task-local set only by the `DetectLocale` middleware. In console commands,
+jobs, the scheduler or MCP calls `trans()` returns the raw key — the mail sent from the console had
 `app.two_factor.mail.reset.subject` as subject, while all HTTP tests were green. For every action reachable from
 console/job/MCP write one test that goes exactly that way and asserts the translated text.
+
+Console commands specifically (see `laravel-rust-backend` §8.1):
+- Test once per language: one app as the installation ships it, one built `.with_envs([("APP_LOCALE", "en")])`.
+  A **package's** test app usually has no localization provider: `laravel_rust_localization::locale()` then answers
+  English whatever `APP_LOCALE` says, so the German test needs `.with_localization()` too. Each test binary compiles
+  `tests/common` on its own, so a helper only some files use is dead code there: define that app in the files that
+  need it.
+- Assert the exit code **and** that nothing else was printed: `.assert_exit_code(1)` plus
+  `.assert_error_output_missing("panic")`. `assert_failed()` alone passed a command whose `laravel::abort(1)` printed
+  "`1` isn't an HTTP status code" after its own message.
+- Run it as a script would: `app.command_args(["users:create", email, "--no-interaction"])` must create nothing;
+  `expects_question(..)` covers the interactive way.
+- **A package's test binary doesn't discover commands defined in the test itself.** A `#[command]` in `tests/common`
+  (an app's own command calling the package's public function) is unknown until the test app registers
+  `.with_commands(|commands, _| { commands.discover(env!("CARGO_CRATE_NAME")); })`.
 
 ## 5. The test database
 
 - Each `#[laravel::test]` runs on its own database copy in a rolled-back transaction (`refresh_database()`); tests
   need a reachable Postgres at `DATABASE_URL` (or SQLite set explicitly).
+- Test databases are always **fresh**: a migration that assumes an older schema the framework now builds differently
+  fails at boot of every test — good, that's the check for "safe on fresh and old databases". The old case needs a
+  manual run against a copy of an existing database.
 - **Ignored `.env` decides the database**: locally `.env` points to SQLite and everything is green; in a fresh
   clone or CI the starter default (Postgres on 127.0.0.1) is used and every test fails at boot. Set the connection in
   `src/testing.rs` (`.with_envs([("DB_CONNECTION", "sqlite"), ("DATABASE_URL", "sqlite::memory:")])`) or commit a
@@ -110,15 +250,91 @@ console/job/MCP write one test that goes exactly that way and asserts the transl
   `public/build`, `node_modules`) fake green gates.
 - A package's tests bring their own driver under `[dev-dependencies]`; check which database they really use before
   writing "packages test on SQLite".
-- Never hard-code IDs; sequences are not reset by rollbacks.
+- Never assume the id a sequence hands out next: rollbacks don't reset sequences, so it depends on the tests that ran
+  before. When a test needs a particular or matching id, set it when creating (§1).
+- **A request cancelled mid-query takes the test's data with it.** The test pool keeps one physical connection with
+  the test's transaction open, documented as "never replaced". But when a test drops a request while one of its
+  queries is in flight (`task::timeout(100.milliseconds(), app.post(..))` to simulate a client that goes away), SQLx
+  replaces that connection anyway. The new one starts a new, empty test transaction, and every row the test created
+  before is gone. Symptom: a rare red run under load (1–6 %), such as `left: 401` for a token the test had just
+  issued. Before blaming the code, count the test's rows right after the cancel
+  (`db::query!("SELECT COUNT(*) FROM mcp_tokens").scalar::<i64>()`): `0` means the transaction is gone, not a code
+  bug. Don't let a cancelling test land inside a query, or create what it needs after the cancel. `eprintln!`
+  diagnostics show only on red runs (libtest captures them), so run a rare failure a few hundred times in parallel
+  (CPU burners and the test binary both at `nice -n 19` for load) and read only the red logs.
 
 ## 6. Concurrency
 
 - Throttles and "only once" logic: fire requests in parallel (`futures::future::join_all`) — a sequential loop never
   shows the check/hit race.
-- A green Rust race test is weak evidence: the test app may run the second request after the first finished. Measure
-  with `Instant` that both really read first, or hold a row with `SELECT … FOR UPDATE` in psql while two real
-  requests run.
+- **"At most n per owner" checked by `count()` and then `create!` races the same way.** Two `issue()` calls joined
+  with `tokio::join!` at n − 1 both count n − 1 and both insert: n + 1. Decide per limit: a soft hygiene limit may
+  stay (say "soft" in its docs); a hard one counts and inserts in one `db::transaction` under
+  `pg_advisory_xact_lock(hash(owner_type, owner_id))` or `SELECT … FOR UPDATE` on the owner's row. Test with a
+  parallel join and assert the count, not only that one call was refused.
+- **An advisory lock (`pg_advisory_xact_lock`) is tested through `pg_locks`, not through timing.** A per-owner limit
+  that counts and inserts under `SELECT pg_advisory_xact_lock(hashtextextended({key}, 0))` has no row to lock while
+  the owner has nothing yet, so `FOR UPDATE` wouldn't hold there. Test it in two parts: record the SQL with
+  `db::listen` and assert the whole sequence equal (`begin`, the lock statement, the count, the insert, `commit`);
+  then issue for two owners of different kinds with the **same id** and once more for the first, and count the
+  advisory locks this backend holds: `SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND pid =
+  pg_backend_pid()` must be 2. The test runs inside a transaction of its own, so the transaction-scoped locks are
+  still held when it asks. Counter-proofs: no lock (sequence red), one global key (count 1), a key without the kind
+  (count 1). Prove the waiting once with two `psql` sessions (the second `pg_advisory_xact_lock` on the same key
+  returns only after the first commits; another key returns at once).
+- **A lock protects only a read whose snapshot is taken after it — on Postgres that means READ COMMITTED.** Under
+  `REPEATABLE READ` the transaction's snapshot is taken at its first statement, and that is the
+  `SELECT pg_advisory_xact_lock(…)` itself: the snapshot predates the wait, so the following `count` misses what the
+  previous holder of the lock inserted and committed. Measured live with a limit of 20 and 50 or 200 issuing at once:
+  20 under READ COMMITTED, **29** under REPEATABLE READ (`ALTER DATABASE … SET default_transaction_isolation`), and
+  under SERIALIZABLE the limit held but the losers got `500` after `transaction_with_attempts(3, …)` ran out. Laravel
+  Rust has no isolation setting, so it takes a changed database, role or URL; say "on PostgreSQL with its default
+  isolation level, READ COMMITTED" in the docs. `SET TRANSACTION ISOLATION LEVEL READ COMMITTED` before the lock only
+  works in the outermost transaction, not as a savepoint inside the application's own. Measure such a limit live in a
+  throwaway stack under every isolation level the docs don't rule out (a barrier, then count the rows), with a
+  counter-proof without the lock. For comparison: MySQL 8.4 with `lock_for_update().count()` held under REPEATABLE
+  READ and READ COMMITTED (the row locks on the owner's existing rows already serialise), SQLite held with a few `500`
+  from its busy timeout.
+- **Database races are not races inside `#[laravel::test]`.** All queries of a test go over **one** database
+  connection: two `db::transaction`s in `task::map(…, 2, …)` get the same `pg_backend_pid` and take twice as long as
+  one (measured: 1.0 s for two `pg_sleep(0.5)`). A "two saves at once" test therefore runs them one after the other
+  and stays green with the row lock removed. Name such tests honestly (`…_one_after_the_other_…`) and test the
+  mechanism instead of the outcome:
+  - Record the SQL with `db::listen` (§3) and require, in order and without a `COMMIT` in between: `BEGIN` → the lock
+    statement → the first write. Compare lowercased and match the lock statement at **both ends**: its exact start
+    (`select "id" from "users" where …`) and that it **ends with** `for update` after `order by "id"`. A mere
+    "contains `for update`" also accepts `… for update skip locked` (a second save skips the locked rows, counts an
+    empty list and goes through — the very race the lock prevents) and `… for update nowait` (a 500 under load).
+  - Counter-proofs: without `lock_for_update`, without `order_by`, with `.skip_locked()`, with `.no_wait()`, and with
+    the check moved before the transaction — each must turn a test red.
+  - Prove the waiting once by hand with two real sessions (two `psql` processes against a throwaway Postgres): the
+    second `SELECT … ORDER BY id FOR UPDATE` waits, then re-checks the rows and no longer sees the one the first
+    transaction changed.
+  - Also assert the loser's answer (422 with the field error, never 500), not only the database count.
+  - **The row can be gone after the wait.** A `FOR UPDATE` that waited for a concurrent `DELETE` returns no row;
+    code that ignores the `pluck` result goes on with the deleted record (a foreign key error and a 500, or a
+    second delete that reports success). Make the lock abort (`.first().or_abort(404)?`). One connection can't
+    wait, so test the end state deterministically: delete the row in a hook the code under test calls after
+    loading the record and before locking (an app-provided trait such as a password check, configured only for
+    that test), assert 404 and no orphan rows, and counter-proof without `or_abort`.
+  - **A shared lock on several rows says nothing about the ones that are gone.** `SELECT … WHERE id IN (…) FOR
+    SHARE` before giving roles waits for a concurrent `DELETE`, then simply returns fewer rows. Code that doesn't
+    compare them with the ids it wanted goes on to insert the pivot row: a foreign key error and a `500`
+    (`user_roles_role_id_foreign`) instead of a field error. Compare the held ids with the wanted ones and answer
+    `422`. When you replace your own lock with a package's, compare what each **checks**, not only what each locks
+    (permissions 0.2.2's `hold_for_giving` locked like the app's own but had no count check). Reproduce it live in a
+    throwaway stack: `psql -c "BEGIN; DELETE FROM roles WHERE id=$ID; SELECT pg_sleep(3); COMMIT;" &`, and within
+    the 3 s send the HTTP request that gives the role; assert the status and that nothing was left behind.
+- **A crowd of HTTP requests in a test queues on that one connection, and the end of the queue runs into the
+  handler timeout.** Every request of the crowd waits for the queries of the ones before it, and the route's default
+  `Timeout` of 30 s counts that wait. Symptom: a crowd test (200 failed tokens at once, 6 queries each) green locally
+  in 8 s, red on a CI runner with `503` among the statuses, the run itself taking just over 30 s; one CPU core instead
+  of eight changes nothing, a few more test binaries against the same Postgres make it fail. Size the crowd by the limit
+  under test, not by the production default: give the test app a lower limit (`max_lookups_at_once(40)` instead of
+  100) and send about twice as many. Don't accept `503` in the assertion and don't raise the timeout; both hide a real
+  error. Counter-proof under load: several copies of the test binary at once against a throwaway Postgres.
+- A green Rust race test outside the database (memory cache, throttles) is weak evidence too: the test app may run the
+  second request after the first finished. Measure with `Instant` that both really read first.
 - Unique index + parallel inserts: assert the loser gets a field error, not a 500.
 
 ## 7. Tracing in tests
@@ -127,6 +343,13 @@ A `tracing::subscriber::set_default` subscriber sees only its own thread. sqlx-s
 runtimes finish spans on worker threads: parent spans never close, events go missing. Tests that rely on span close
 or cross-thread events need their own test file with a global subscriber (`OnceLock` + `set_global_default`) and a
 multi-thread runtime. Check under a global subscriber before reporting "span never closes" upstream.
+- **A blocking wait in a write is often a test's barrier.** Removing it (a store that made a job wait until its trace
+  was on disk) turns tests red that read the files straight away. Give them an explicit barrier through the read API,
+  which flushes or polls with a deadline, instead of keeping the wait in production code.
+- **Regression test for a self-deadlock in a layer:** run it in its own process with a global subscriber (it has no
+  reentrancy guard), do the work on a spawned thread and wait with `recv_timeout`, so a hang fails after seconds
+  instead of hanging the run. Example: a field whose `Debug` writes a `tracing::debug!` while a span is opened or a
+  field is recorded later in an entered span.
 
 ## 8. Frontend tests (Vitest + React Testing Library)
 
@@ -152,7 +375,25 @@ Setup that works with the starter's Vite Plus:
   Reproduce locally with `CI=true npx vp test run`.
 - `setup.ts` mocks `usePage`, neutralises `Head`, spies on `router.visit/get/post/put/patch/delete/reload` (`useForm`
   uses the same router singleton). A `page.ts` helper sets props per locale with the **real** `lang/*.json`, so every
-  test runs in de and en.
+  test runs in de and en. Components of a package that read `usePage` (a module switcher, a table) need `setPage(..)`
+  in their tests too, or they fail on destructuring `undefined`.
+- happy-dom applies no CSS: an element shown only below a breakpoint (`sm:hidden`) and its twin shown above it are
+  both in the DOM. Assert both copies (`getAllBy…` with the expected count, `closest('.sm\\:hidden')`) instead of
+  `getBy…`, and check the real layout in the browser.
+- **happy-dom (21.x) matches `:focus-visible` on every focus**, also one from a pointer or touch
+  (`button.focus(); button.matches(':focus-visible')` → `true`). Behaviour that tells keyboard focus from a tap
+  (`onFocus={(e) => e.target.matches(':focus-visible') && open()}`) can't be tested there: such a test fails with the
+  fix and passes without it. Prove it in the browser with real touch events (§9.2).
+- **A lazily loaded component (`React.lazy`) can outlast `findBy…` on a cold run.** `findBy` waits 1 s; the first
+  transform of a chunk with a big dependency (react-day-picker + date-fns) took longer on a cold cache — red once,
+  green on every rerun, so CI's cold run is where it fails. Load the chunk once ahead in the test file:
+  `beforeAll(() => import('@/components/data-table/day-picker'));` — don't raise the timeout.
+- **Calendars and date pickers:** pin the day with `vi.useFakeTimers({ toFake: ['Date'] })` (or
+  `{ shouldAdvanceTime: true }` when the test also waits on debounces) plus `vi.setSystemTime(new Date(2026, 11, 5, 12))`,
+  then click a day through its grid cell: `within((await screen.findAllByRole('gridcell', { name: '1' }))[0]).getByRole('button')`
+  (outside days of the previous month come later in the grid only when the month starts on the week's first day —
+  take the first match of the shown month). Assert the query sent (`2026-12-01`) and the label shown per language;
+  happy-dom's own locale is en, so a German assertion catches code that formats with the browser's language.
 - A test that reads source text should use `node:fs` (`globSync` + `readFileSync`), not `import.meta.glob(…?raw)`:
   knip treats the glob as imports and then considers every file used.
 - Prove "test code is not in the bundle" with byte-identical builds of the commit and its parent
@@ -164,6 +405,11 @@ Tests are not enough; look at the running app. What makes an E2E check count:
 - **Own throwaway account** with neutral settings (locale NULL, appearance system). A shared test account's saved
   language/theme overrides `Accept-Language` and media emulation. Create it with the app's bcrypt cost (a hash with
   another cost is rewritten on first login, see security §3.4), delete it and its sessions/tokens afterwards.
+- **Never set an encrypted column by SQL** (such as `two_factor_secret`). The model decrypts it whenever the user
+  is loaded, so a plain value ("probe-secret") turns every request of that user into a 500, `/favicon.ico` included
+  (`error occurred while decoding column two_factor_secret: The payload is invalid`). Set 2FA up for real through
+  the profile: compute the TOTP from the shown key (Python stdlib `hmac` + `base64.b32decode`), enter code and
+  password. Plain columns (a count such as `recovery_codes`) may still come by SQL.
 - Match URLs on `pathname` only: `waitForURL(/manager/)` already matches a host containing "manager". Use
   `waitForURL(u => !new URL(u).pathname.startsWith('/login'), { waitUntil: 'commit' })`.
 - Timing races: create every input first, log the state right before the trigger (e.g. dialog still mounted,
@@ -173,18 +419,118 @@ Tests are not enough; look at the running app. What makes an E2E check count:
   feature test always sends a real request.
 - Measure against geometry, not screenshots: compute the expected crop from element rects and compare with
   `magick compare -metric RMSE`; screenshot resampling alone adds ~0.03.
-- New `lang/*.json` keys are loaded at app start — restart the app before judging texts.
+- New `lang/*.json` keys are loaded at app start — restart the app before judging texts. The same goes for a new
+  `npm run build` against a release binary: it reads the Vite manifest once, and the page loads 404 assets until the
+  app restarts.
 - Cover de and en, light and dark, desktop and a phone viewport (1170×2532); look at every screenshot yourself.
+  With agent-browser, `set device "iPhone 15"` (iPhone user agent) followed by `set viewport 390 844 3` gives exactly
+  1170×2532; its device list may not know older models (`Unknown device: iPhone 13`). Print `innerWidth` and
+  `devicePixelRatio` once.
+- **Languages for guests and for links with a `#`.** A guest's language sticks to the session from its first visit:
+  `set headers '{"Accept-Language":"en"}'` alone changes nothing afterwards; clear the session's cookies before each
+  language. A signed-in account speaks its profile's language; set that instead. And a link whose token sits in the
+  fragment (`/reset-password#token=…`) is not reloaded when opened again: the second `open` of the same URL is a jump
+  within the page, so the previous language and scheme stay and the "en" screenshot shows German. Open `about:blank`
+  before every `open` of such a link. Read the heading of each language's screenshot, don't trust the file name.
+- **Screenshots must show the final code.** A fix made during the E2E round (found on the screenshots) needs new
+  screenshots of the fixed state; the old ones prove the bug, not the fix.
 - A deletion answer ("ok") is no proof; check the effect (count before/after, 404 per id).
+- **Hidden records:** prove "not visible" on every list, filter, count and page text *and* in the page's props
+  (`data-page`), for a seeded record that has a name and an action in the log — an empty table proves nothing.
+- **A throwaway stack without a host server:** run the app's own binary in a container (`archlinux:latest` matches
+  the host's glibc), the clone mounted read-only at `/app`, `--tmpfs /app/storage`, `--env-file` from a `.env` made by
+  `key:generate` out of `.env.example`, only `DATABASE_URL` and `APP_URL` overridden — that also proves "starts with
+  `.env.example`". The DevTools bar exists only in debug builds; run a second container with the debug binary for
+  query counts. The CLI reads the `.env` of its **working directory**: started from another checkout it takes that
+  one's settings (and its startup check refuses them loudly — good). With `APP_ENV=production` `migrate` asks for
+  confirmation and, without a terminal, prints "Command cancelled." — use `migrate --force`. Replacing the binary of
+  a running container fails with "Text file busy": stop it, copy, start. Query counts of one request without the
+  DevTools bar: `ALTER DATABASE <db> SET log_statement = 'all'` on the throwaway Postgres, restart the app (new
+  connections), send the request, count the `statement:`/`execute` lines since its timestamp, then `RESET`.
+
+### 9.1 A real MCP client
+
+An MCP endpoint counts as working when a real client connects, not when curl gets JSON:
+- Make the token the way a person does (the profile dialog), read the shown command from the page into a `0600` file
+  in the scratch area — never echo it, never keep a screenshot that shows it.
+- Run the client with an **isolated** home and an empty environment, so the real client config and any agent
+  session around you stay untouched:
+  `env -i PATH="$PATH" HOME="$tmp" XDG_CONFIG_HOME="$tmp/.config" bash -c 'claude mcp add … && claude mcp list'`.
+  `claude mcp list` runs the health check (initialize) and prints `✔ Connected` — no Claude login needed.
+- Check that the app saw the client (`last_client` such as `claude-code 2.1.x`, `last_used_at` set), then call
+  `tools/list` and one read and one write tool with the same token over HTTP, and assert the tool list matches the
+  token's areas and the hidden records stay hidden there too.
+- Delete the token, its log entries and the isolated home afterwards.
+
+### 9.2 Phones: real touch, and nothing invisible on top
+
+- **A phone check needs touch events, not mouse events in a phone viewport.** agent-browser's `click` sends mouse
+  events (`pointerType: "mouse"`) even after `set device "iPhone 14"`. A floating button that opens on
+  `pointerenter` from a mouse is then opened by the hover and closed again by the click, and a bug that only touch
+  shows stays hidden: a tap that focuses the button (Chrome/Android do) fires `focus` before `click`, so an
+  `onFocus` that opens and an `onClick` that toggles close the bar in the same tap. Tap with Playwright
+  (`hasTouch: true, isMobile: true`, `page.touchscreen.tap(x, y)`) or, from agent-browser, over its CDP endpoint
+  (`agent-browser get cdp-url`, attach to the page target, `Input.dispatchTouchEvent` `touchStart` + `touchEnd` at
+  the element's centre). Log the events once (`pointerdown:touch`, `focusin`, `click`) to see that it really is touch.
+- **Floating elements: test what a tap hits, not what the screenshot shows.** A closed menu kept in the layout with
+  `opacity-0` and `pointer-events-none` still leaves its fixed wrapper as an invisible click target. Scroll to the
+  page end and call `document.elementFromPoint` on the centre of every action there (it must return that action),
+  and walk a 4 px grid over the wrapper's rect outside its button (nothing may land inside the wrapper). The fix is
+  `pointer-events-none` on the wrapper and `pointer-events-auto` only on the button and the open menu.
+
+### 9.3 Passkeys with Chrome's virtual authenticator (CDP)
+
+No real devices or accounts: Playwright (`playwright-core` with `/usr/bin/chromium`) and a CDP session per page.
+- `WebAuthn.enable`, then `WebAuthn.addVirtualAuthenticator` with `protocol: 'ctap2'`, `transport: 'internal'`,
+  `hasResidentKey`, `hasUserVerification`, `isUserVerified`, `automaticPresenceSimulation: true`.
+  `WebAuthn.getCredentials` shows whether a credential is resident (`isResidentCredential`) — the check that found
+  webauthn-rs' `residentKey: "discouraged"` (security §10).
+- **Conditional UI (autofill) fires on its own** while presence simulation is on: a login page with
+  `autocomplete="username webauthn"` signs in as soon as it loads, and a button click races it (two sign-ins, a
+  stale counter, a refused "clone"). For a screenshot of the login page turn presence off
+  (`WebAuthn.setAutomaticPresenceSimulation`), shoot, turn it on and `reload()`: a pending conditional request is not
+  released when presence is switched on later. To test the button instead, hide autofill with
+  `page.addInitScript(() => { PublicKeyCredential.isConditionalMediationAvailable = async () => false; })`.
+- **Carry the credential with its counter.** Moving a passkey into the next browser (`WebAuthn.addCredential`) with the
+  `signCount` of an earlier export is a stale copy; a counter check refuses it as a clone. Export after every use. An
+  older export is exactly what proves the clone check.
+- A second authenticator (`transport: 'usb'`) stands in for a security key; switch the first one's presence off so
+  the browser asks the second.
+- **Mails that are text only screenshot blank** through `page.setContent(message.HTML)`. Open Mailpit's own view
+  (`/view/{id}`) instead; it shows subject, recipient and body for HTML and text.
+- Inertia's page data in `<script data-page>` is the **first** load's; reload before reading ids from it (inertia
+  §2.8).
 
 ## Review checklist
 
-- [ ] Every protection has a counter-proof that turns a test red.
+- [ ] Every protection has a counter-proof that turns a test red — for rate limits also the key's scope; for
+      per-owner limits also the owner kind (equal ids, set when creating); for a guard enforced twice a mutant that
+      removes every copy, and the single mutants that stay green explained.
+- [ ] Mutation series in a warm build cache: `touch` before each run, an original run first that is green; a target
+      copied from another folder gets `cargo clean -p <crate>` first; no two copies of a crate share a target dir.
+- [ ] No test relies on two sequences or on the next id a sequence hands out.
+- [ ] Messages asserted in full, in every language; boundaries tested on the boundary.
 - [ ] No stale `acting_as` object, no flag read before the change it checks.
-- [ ] Rate-limit tests freeze time; throttles tested in parallel.
-- [ ] Query budget test in its own binary for every new or changed page.
-- [ ] Console/job/MCP paths tested with translated output.
+- [ ] Inertia GETs in tests send `X-Inertia-Version` from a page the test has open.
+- [ ] Rate-limit tests freeze time; throttles and count limits tested in parallel.
+- [ ] Crowd tests sized by a lowered limit, far below the 30 s handler timeout on one connection; `503` is never an
+      accepted status.
+- [ ] Database "races" in `#[laravel::test]` named as sequential; the lock itself tested via `db::listen` (start and
+      end of the statement anchored, inside the writing transaction), with counter-proofs incl. `skip_locked`/`no_wait`.
+- [ ] A count limit under a lock measured live under every isolation level its docs don't rule out (Postgres:
+      REPEATABLE READ breaks an advisory lock before the count), with a counter-proof without the lock.
+- [ ] A rare failure in a test that cancels requests is checked against the test's rows first (a cancel mid-query
+      loses the test's transaction).
+- [ ] Tests that compare calendar days pin the clock with `travel_to`; the day boundary has a test at 00:05 UTC.
+- [ ] Query budget test in its own binary for every new or changed page; every `#[laravel::once]` covered by a case
+      that asks twice; the session cleanup lottery is off in the test app.
+- [ ] Console/job/MCP paths tested with translated output; console commands per language, exit code plus "no panic",
+      a run without a terminal.
 - [ ] Gates also green in a fresh clone.
-- [ ] Frontend tests outside `pages/`; bundle unchanged by tests.
-- [ ] E2E with an own account, de/en, light/dark, desktop/phone, screenshots looked at.
+- [ ] Frontend tests outside `pages/`; bundle unchanged by tests; no keyboard-vs-touch focus test in happy-dom;
+      lazily loaded chunks loaded ahead in `beforeAll`.
+- [ ] E2E with an own account, de/en, light/dark, desktop/phone, screenshots of the final code looked at (language
+      read from each screenshot; guests start afresh per language; `#` links opened after `about:blank`); CSRF probes
+      measured on the state with positive controls; MCP with a real client; phones with real touch events and
+      `elementFromPoint` on actions next to floating elements.
 - [ ] Code readable for people: domain names, short steps, framework forms, comments only for the why.
