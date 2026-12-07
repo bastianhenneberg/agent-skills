@@ -8,7 +8,8 @@ add our conventions on top.
 ## Install
 
 ```bash
-# one skill, into the current project's .agents/skills/
+# one skill, into the current project's .agents/skills/ — start with the session skill
+npx -y skills add bastianhenneberg/laravel-rust-skills@laravel-rust-session-start -y
 npx -y skills add bastianhenneberg/laravel-rust-skills@laravel-rust-packages -y
 
 # every skill in this repo
@@ -25,6 +26,7 @@ installing. These are plain Markdown, no scripts.
 
 | Skill | Use when |
 |---|---|
+| [`laravel-rust-session-start`](skills/laravel-rust-session-start/SKILL.md) | **First, in every new session:** how a session runs — plan, definition of done, gates, E2E, review, releasing. Points to the others. |
 | [`laravel-rust-project-setup`](skills/laravel-rust-project-setup/SKILL.md) | Creating an app or package, upgrading laravel-rust, changing CI, adding a dependency, or local gates green but CI red. |
 | [`laravel-rust-backend`](skills/laravel-rust-backend/SKILL.md) | Handlers, actions, models, migrations, input, feature flags, localisation, mail, jobs, console. |
 | [`laravel-rust-security`](skills/laravel-rust-security/SKILL.md) | Login, registration, reset, 2FA, rate limits, access gates, account-changing admin/API tools, logging. |
