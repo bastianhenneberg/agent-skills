@@ -5,6 +5,7 @@ Agent skills collected from real projects, one folder per family:
 | Folder | For |
 |---|---|
 | [`skills/laravel-rust/`](skills/laravel-rust/) | Building with [Laravel for Rust](https://crates.io/crates/laravel-rust) the way our apps and packages are built |
+| [`skills/mobile/`](skills/mobile/) | Native apps on a shared Rust core: Kotlin/Compose on Android, SwiftUI on Apple (planned) |
 
 ## Laravel for Rust
 
@@ -65,3 +66,25 @@ finds each skill by its folder.
 ## License
 
 MIT
+
+## Native apps on a Rust core
+
+One Rust core, exported with [UniFFI](https://mozilla.github.io/uniffi-rs/), and a native view on each platform:
+Kotlin with Jetpack Compose on Android, SwiftUI on Apple. The skills hold what we measured building our first such
+app and point to the official Google and Swift skills for everything they already cover. The Apple parts are a plan
+until we have built them, and say so.
+
+### Install
+
+```bash
+npx -y skills add bastianhenneberg/agent-skills --skill 'rust-mobile-core' --skill 'android-*' -y
+```
+
+### Skills
+
+| Skill | Use when |
+|---|---|
+| [`rust-mobile-core`](skills/mobile/rust-mobile-core/SKILL.md) | Designing the core's exported API, building it for Android/Apple targets, generating bindings, threads and async across the boundary. |
+| [`android-app-setup`](skills/mobile/android-app-setup/SKILL.md) | Setting up or upgrading the Android project, wiring screens to the core, the quality gates (warnings as errors, ktlint, detekt, Lint, R8), release-only crashes, the emulator without KVM. |
+| [`android-security`](skills/mobile/android-security/SKILL.md) | Storing tokens (Keystore), backups, pairing and TLS pinning in the core, exported components, permissions, native code. |
+
