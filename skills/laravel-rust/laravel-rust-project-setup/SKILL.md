@@ -13,7 +13,7 @@ Checked against **laravel-rust 0.2.0** (CLI 0.3.0, Rust 1.100).
 |---|---|---|
 | Framework skills (`writing-laravel-rust-apps`, `database-and-models`, `validation-and-input`, `auth-and-authorization`, `testing-laravel-rust-apps`, `queues-and-workflows`, `inertia-frontend`, `upgrading-laravel-rust`) | everything the framework covers | ship with `laravel new --rust` in `.agents/skills/` |
 | `apollographql/skills@rust-best-practices` | plain Rust: borrowing, errors, clippy discipline | `npx -y skills add apollographql/skills@rust-best-practices -y` |
-| This repo's skills | our learnings on top | `npx -y skills add bastianhenneberg/laravel-rust-skills -y` |
+| This repo's skills | our learnings on top | `npx -y skills add bastianhenneberg/agent-skills --skill 'laravel-rust-*' -y` |
 | Rust API Guidelines, Microsoft Pragmatic Rust Guidelines | reference for package APIs | read, no skill |
 
 **On conflict the framework skills win** for handlers, models, input, auth, tests, errors: `laravel::Result`, not
@@ -223,6 +223,14 @@ and origin kept, unused parts left out) than waited for.
 - **Gates count only from a fresh clone** too (`git clone`, `--locked`): ignored `.env`, `public/build`, `node_modules`
   make local gates green that fail in CI. `cargo package` refuses a dirty tree: run it (and a remote CI run of a
   worktree) on the committed state, not with uncommitted files around.
+- **Check the README's quick start word for word**, in a fresh clone and in CI: `npm run dev`, not `cargo run`.
+  Symptom: `npm run dev` in a fresh clone stops with `` `vp dev` at the workspace root needs a target package ``, and
+  `concurrently --kill-others` takes the server and the queue down with it. Cause: once the app has npm workspaces (a
+  package of its own with a `package.json`), Vite+ wants a target for every `vp` call at the root; `build` had
+  `vp -C . build`, `dev` didn't. Rule: every `vp` call at the root of an app with workspaces gets `-C .`
+  (`"dev:vite": "vp -C . dev"`). It goes unnoticed when agents and CI start the app with `cargo run`. Have a CI job
+  start `npm run dev` (with `LARAVEL_BYPASS_ENV_CHECK=1`, or laravel-vite-plugin refuses under `CI=true`) and check
+  `/up`, `/login` and `http://localhost:5173/@vite/client`. Found with Vite+ 1.8.
 - Mutations and builds that would rewrite `public/build` or trigger a file watcher run in a copy (worktree or rsync
   without `target/node_modules`, `node_modules` symlinked), never in a tree others use.
 

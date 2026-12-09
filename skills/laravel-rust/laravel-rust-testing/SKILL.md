@@ -105,6 +105,12 @@ The framework caches resolved flag values per "request"; in a test that is the w
 `Theme::current()` before a `PUT` keeps the old value afterwards. Check the effect over HTTP (`GET` +
 `assert_see_html` / Inertia prop) instead of reading the flag directly before the change.
 
+The same goes for anything memoised with `#[laravel::once]`, and the read can be hidden in a helper. In one app,
+granting a permission read which modules are on (a memoised function). A test helper that switched a module on and
+then granted the permission froze "on" for the rest of the test, and a later step that switched the module off was
+still answered as on. In setup helpers, switch flags last, after every call that might read them, and keep a test
+that switches the flag off after the setup. Checked against laravel-rust 0.2.0.
+
 Tests also run on the **memory** feature store: no `features` row is written, so `db::table("features")` finds nothing
 to change. To test what happens to a stored value a hand or another version changed (it must fail closed, see
 `laravel-rust-packages` §3), give that test an app with `.with_envs([("FEATURE_STORE", "database")])` (the `features`

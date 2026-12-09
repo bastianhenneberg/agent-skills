@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-security
-description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, no lockout), second-factor and recovery-code storage, password checks that skip the throttle, host/IP fallbacks, hiding routes "like an unknown path", side paths that skip a verification step, password-field listeners, ending other sessions, secrets in logs and error texts, admin tools that touch the caller's own account, look-alike names (Unicode confusables), security headers and a strict nonce CSP with Inertia/Radix/Sonner/Vite (laravel-rust-security-headers), proving "no CSP violation" and CSP reports. Use when building or reviewing login, registration, password reset, 2FA, rate limiting, access gates, admin/MCP tools that change accounts, unique names people choose from, response headers/CSP/HSTS/CSP reports, or anything that logs request or mail data.
+description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, no lockout, per-IP budget against credential stuffing), second-factor and recovery-code storage, password checks that skip the throttle, host/IP fallbacks, hiding routes "like an unknown path", side paths that skip a verification step, password-field listeners, ending other sessions, secrets in logs and error texts, admin tools that touch the caller's own account, look-alike names (Unicode confusables), security headers and a strict nonce CSP with Inertia/Radix/Sonner/Vite (laravel-rust-security-headers), proving "no CSP violation" and CSP reports. Use when building or reviewing login, registration, password reset, 2FA, rate limiting, access gates, admin/MCP tools that change accounts, unique names people choose from, response headers/CSP/HSTS/CSP reports, or anything that logs request or mail data.
 ---
 
 # Laravel Rust: security traps
@@ -28,6 +28,9 @@ a fixed window.
 - Measure a lock in **one** script with timestamps per attempt; between two manual steps the bucket refills.
 - In tests call `app.freeze_time()` before "n allowed, n+1 refused", otherwise elapsed time refills a slot and the
   test flakes. `app.travel(…)` then proves the refill.
+- In a browser check of a lock, send the burst in parallel and keep it running while the browser submits: 31
+  sequential tries over 16 s all pass a `per_minute(30)` (8 slots refill meanwhile), and after one burst the next
+  slot is free 2 s later, so the click often gets through and shows the ordinary error instead of the lock.
 
 ### 1.2 Count the attempt *before* a slow check — the docs' `check`/`hit` login pattern is bypassable
 
@@ -61,9 +64,25 @@ OWASP ASVS 5.0 6.3.5 (notify on partially successful authentication).
    the ceiling, unlock via password reset or an admin.
 3. **Notice** — mail the owner after a few failures ("someone knows your password"), at most once per hour.
 
-The same applies to the password itself: a key of `email|ip` alone lets a botnet try one account from many addresses
-without end. Add a per-account limit (and a daily ceiling, NIST: ≤ 100 failures) next to the per-IP one; slow down
-instead of hard-locking, so nobody can lock strangers out.
+### 1.3a The password needs three budgets, and only one of them comes back on success
+
+**Symptom:** login throttled by `email|ip` (5/min) and per account over every IP (20/h); one IP still tries leaked
+pairs on account after account without end (credential stuffing), five per address.
+**Standard:** OWASP Credential Stuffing Prevention / Authentication Cheat Sheet (limit per IP across accounts besides
+per account), NIST SP 800-63B §3.2.2, RFC 6177 (an IPv6 client by its /64).
+**Rule:**
+- Count three keys before the hash: `email|ip` (typing errors), **ip over every address** (one client, many
+  accounts), account over every IP (many clients, one account); plus the DB-counted ceiling of 1.3.
+- Check the per-IP budget before the per-account one: once the IP ran out, its tries no longer spend the accounts'
+  budgets, which their owners need on a new device.
+- A right password clears only `email|ip`. Some leaked pairs are right; clearing the per-IP budget on each would hand
+  the attacker a fresh one.
+- Spare a known device (signed device cookie bound to account and password) from the per-IP and per-account budgets,
+  so an attacker behind the office IP can't hold up the owner's browser. Slow down instead of hard-locking.
+- Same answer for an address with and without an account (status, message, `Retry-After`); test it by comparing both
+  responses. Apply the same budget to second-factor codes and password confirmation.
+
+(laravel-rust-authentication 0.6.4 on laravel-rust 0.2.0.)
 
 ### 1.4 The bucket counter lives in the cache store
 
@@ -222,6 +241,14 @@ not stored by curl over plain http: probe over HTTPS before calling a 419 a find
 `PreventRequestForgery` only same-origin writes reach it, so it is not exploitable there — but never call `back()`
 from a `GET` handler or a CSRF-exempt route; redirect to a named route instead.
 
+Without a `Referer` (pages with `Referrer-Policy: no-referrer`, fetches, some privacy settings) `back()` returns
+the session's previous URL. `StartSession` records it for every `GET` that matched a route and is neither ajax
+(`X-Requested-With`) nor a prefetch (`Sec-Purpose`/`Purpose`/`X-Moz`). A script that polls a JSON route with
+`fetch()` therefore becomes "the previous page": a failed form post goes back to JSON. Mark such calls as prefetch,
+not ajax — `X-Requested-With` also makes `expects_json()` true and turns error pages into JSON. The framework has
+no per-route exemption and `set_previous_url` is crate-private; the key is `_previous.url`
+(`Session::previous_url()` reads it).
+
 ## 5. "Like a path that doesn't exist"
 
 **A 404 protects nothing by itself.** It only hides that something exists; the real protection is the check behind
@@ -257,6 +284,27 @@ against `/nothing`, with the same method, headers, cookies, cross-site included,
 the `features` table and decides package switches nobody turned on. Writes on anonymous `GET` are a trap for
 caches, read replicas and anyone who assumes `GET` is safe. Keep it off guest paths
 (`laravel-rust-performance` §2.1).
+
+### 5.2 The session's previous URL is part of the answer
+
+A "hidden" route compared only by status, headers and body can still leak: if `StartSession` records the hidden
+route as the previous URL but not the unknown path (or the other way round), a later `back()` without `Referer`
+tells the stranger which one exists. This happens as soon as anything changes what the session remembers for the
+real routes (a prefetch mark, a different method set, a rewrite). Rules:
+
+- Whatever you change for routes you hide must be undone when you reject: a path only the app's fallback takes is
+  remembered with its full URL including the query (`full_url()`, not `url()`), unless the client itself sent ajax/prefetch.
+- Decide "is this one of my routes" from **the same table the router registers**, compared the way the router
+  compares (exact path, no trailing-slash folding). Two path rules — one for routing, one for marking — drift:
+  `/_tool/` counted as the panel for marking while the router took only `/_tool`, so the request fell to the
+  app's fallback marked but un-rejected.
+
+**Test it as a table against a twin.** Register nothing under a twin prefix (`/_xtool` for `/_tool`), then for
+every gate setting × with/without key × asker (stranger, signed-in stranger, allowed machine) × request kind (GET,
+HEAD, XHR, `Sec-Purpose`, `Purpose`, `Accept: application/json`, Inertia) × path form (bare prefix, trailing slash,
+query, encoded query, sub-route with trailing slash, unknown sub-path, internal rewrite target) compare status,
+body, header names **and** where `back()` goes afterwards (map the twin's URL back before comparing). Collect all
+differences and fail once with the list. Prove each guard by mutation: removing it must turn the table red.
 
 ## 6. What ends up in logs
 
@@ -508,7 +556,9 @@ Checked with **webauthn-rs 0.6.2** and laravel-rust-authentication 0.4.0.
 - [ ] Every throttle around a slow check uses `attempt` before the check; a parallel test proves it.
 - [ ] No counted check (password, code) inside a transaction that rolls back when it fails.
 - [ ] Lock messages give rounded-up seconds; tests freeze time.
-- [ ] Guessable factors: rate **and** DB-counted ceiling **and** owner notice; login also limited per account.
+- [ ] Guessable factors: rate **and** DB-counted ceiling **and** owner notice.
+- [ ] Password: budgets per `email|ip`, per IP over every address, per account over every IP; success clears only
+      the first; known devices spared; same answer with and without an account.
 - [ ] Codes under 112 bits stored with a salted password hash.
 - [ ] No framework convenience rule beside the app's own guarded check; one path per protected action.
 - [ ] Side paths discard unverified state; conditional writes carry their condition in `WHERE`.
@@ -519,6 +569,9 @@ Checked with **webauthn-rs 0.6.2** and laravel-rust-authentication 0.4.0.
 - [ ] No access decision on `host()`/`ip()` fallbacks; trusted proxies per installation from the environment, no
       private /12 or /8; no `Redirect::back()` outside CSRF-protected writes.
 - [ ] "Hidden" routes compared byte-for-byte with a real unknown path, debug on and off; fallback without CSRF.
+- [ ] Hidden routes: twin table test that also compares the session's previous URL (`back()` without `Referer`);
+      marking and routing read one path table.
+- [ ] Toolbar/polling `fetch()` to JSON routes marked as prefetch, so `back()` never lands on JSON.
 - [ ] 404 never stands in for an authorisation check; `APP_DEBUG` off wherever strangers reach the app.
 - [ ] No `feature::all()` (or other writes) on guest `GET`s.
 - [ ] No addresses, mail bodies or response bodies in collected logs.

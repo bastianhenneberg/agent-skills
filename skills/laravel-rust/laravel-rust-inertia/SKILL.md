@@ -1,11 +1,11 @@
 ---
 name: laravel-rust-inertia
-description: Inertia v3 + React + Tailwind 4 + shadcn traps in Laravel for Rust apps that the starter's inertia-frontend skill doesn't cover — toasts via flash and middleware order, success vs navigate events, page props shadowing shared props, prefetch and server side effects, useForm keeping secrets as defaults, unticked boxes and empty lists that send nothing, props in browser history, 409 with X-Inertia-Redirect, a record deleted while its page is open, the pages/ glob bundling tests, props! shorthand, pagination, breadcrumbs, Radix dialogs and measuring libraries, date fields in the app's language, focus lost to inert, shadcn presets, Tailwind source(), page-prop TypeScript generated with ts-rs (serde attributes it ignores, Timestamp, name collisions). Use when building or reviewing pages, forms, toasts, shared props, layouts, date filters, typed page props, or frontend build setup.
+description: Inertia v3 + React + Tailwind 4 + shadcn traps in Laravel for Rust apps that the starter's inertia-frontend skill doesn't cover — toasts via flash and middleware order, success vs navigate events, page props shadowing shared props, prefetch and server side effects, useForm keeping secrets as defaults, unticked boxes and empty lists that send nothing, props in browser history, 409 with X-Inertia-Redirect, a record deleted while its page is open, Referrer-Policy surviving Inertia visits, the pages/ glob bundling tests, props! shorthand, pagination, breadcrumbs, Radix dialogs and measuring libraries, date fields in the app's language, focus lost to inert, shadcn presets, Tailwind source(), vite-plus and its pinned Vite core, page-prop TypeScript generated with ts-rs (serde attributes it ignores, Timestamp, name collisions). Use when building or reviewing pages, forms, toasts, shared props, layouts, date filters, typed page props, or frontend build setup and updates.
 ---
 
 # Laravel Rust: Inertia frontend traps
 
-Checked against **laravel-rust 0.2.0** (inertia-laravel-rust 0.1.1), Inertia 3.x, React 19, Tailwind 4, shadcn. Base:
+Checked against **laravel-rust 0.2.0** (inertia-laravel-rust 0.1.2), Inertia 3.x, React 19, Tailwind 4, shadcn. Base:
 the framework skill `inertia-frontend` and `<docs>/inertia.md`.
 
 ## 1. Toasts: every change answers with one
@@ -134,6 +134,25 @@ login that meant: the address field's waiting WebAuthn request aborted and new o
 Return the functions from `useMemo` keyed on what they read (`[language, translations]`), and test it: type into a
 field and assert the effect's request happened once. Don't drop the dependency to silence it; the lint is right.
 
+### 2.10 A page's `Referrer-Policy` outlives it when you leave by an Inertia visit
+
+**Symptom:** after leaving a page that sends `Referrer-Policy: no-referrer` (pages that read a token from the URL:
+password reset, magic link, sign-up confirmation), every later `Redirect::back()` and every validation redirect lands
+on the wrong page, also on unrelated pages of the app (saving a profile ends somewhere else). With a dev toolbar that
+fetches JSON, Inertia even shows its "must receive a valid Inertia response" dialog.
+**Cause:** a response header policy belongs to the **document**. An Inertia `<Link>` or `router.visit` stays in the
+same document, so the browser keeps the first page's policy and sends no `Referer` for every request after it.
+`back()` then falls back to the session's previous URL, which Inertia's XHR GETs don't update.
+**Rule:** every way away from a page with a stricter referrer policy is a full page load:
+- links: plain `<a href>`, not Inertia's `<Link>` (list every link of every state of the page, not just the obvious one);
+- form success: a redirect Inertia must follow as a new document (`409` + `X-Inertia-Location`);
+- a form that answers with a redirect to the page itself: `Redirect::to(page)`, not `back()`;
+- 422 stays on the page, which is right, the policy belongs there.
+
+Test it where the fix lives: a Vitest that clicks each link and asserts the click is not prevented and
+`router.visit` is never called (a server test can't tell the two links apart: the server answers both the same), plus
+an E2E that leaves by each link, submits a form on the next page and checks it lands where it should.
+
 ## 3. Forms
 
 ### 3.1 After success, `useForm` takes the sent data as new defaults — secrets included
@@ -205,6 +224,14 @@ tie-breaker.
   `@license` comments when minifying.
 - Keep pages small: heavy widgets (`input-otp`, croppers, calendars) in their own lazily loaded chunk; report bundle
   sizes from `npm run build` for each changed page — also for shared chunks (`filters-*.js`) every table page loads.
+- **`vite-plus` and the `vite` alias move together.** The starter pins `vite-plus` exactly and points `vite` (in
+  `dependencies` and `overrides`) at `npm:@voidzero-dev/vite-plus-core@<version>`. Raising only `vite-plus`, as a
+  grouped bot update does, stops `vp build` with "Expected @voidzero-dev/vite-plus-core@8.4.0, but found
+  @voidzero-dev/vite-plus-core@8.3.8001". Read the core version with `npm view vite-plus@<new> dependencies.vite` and
+  change all three places in one commit (checked with vite-plus 1.9.0 / core 8.4.0). A new Vite core may regroup
+  chunks (8.4 merged the entry's 20 static imports into 2 files of the same size): compare the initial load — the
+  entry plus everything it imports statically, from `manifest.json` — not the file count, and check that every page
+  is still its own dynamically imported chunk.
 
 ## 6. Components
 
@@ -316,12 +343,14 @@ before and after with `jq -S 'del(.version)'`.
 - [ ] DOM state from props updates on `navigate` **and** `success`.
 - [ ] No page prop shadows a shared prop the root view reads.
 - [ ] No `prefetch` on links whose visit has a server side effect.
+- [ ] Pages with a stricter `Referrer-Policy` are left by full page loads only (plain links, 409 redirects).
 - [ ] Secrets not in `useForm` defaults, not in props that stay in history.
 - [ ] Forms send every shown box and checkbox list explicitly (`false`, `[]`); hidden boxes not at all.
 - [ ] No native date inputs; calendar months, weekdays and labels in the app's language; calendar lazily loaded.
 - [ ] Hand-built panels give focus back on Escape.
 - [ ] Out-of-range pages 404; page navigation translated.
 - [ ] No tests under `pages/`; Tailwind sources pinned; bundle sizes reported.
+- [ ] `vite-plus` raised together with its `vite-plus-core` alias (dependency and override); initial load compared.
 - [ ] Prop types with ts-rs: no serde attribute from the §7.1 table without its `#[ts(..)]` twin; timestamps via `#[ts(as = ..)]`.
 - [ ] Generated prop types checked against real responses pasted as `satisfies` literals (§7.4), per permission level.
 - [ ] Code readable for people: domain names, short steps, framework forms, comments only for the why.

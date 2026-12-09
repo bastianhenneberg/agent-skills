@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-performance
-description: Measuring and keeping Laravel for Rust pages fast — query budgets per page, feature flag queries (and why feature::all writes defaults on guest requests), what a database cache store costs, per-request memoisation, N+1 that tracing hides, "repeated" statements that read different rows, transaction spans, the database queue's index, reading query counts from traces or Postgres logs, and reporting numbers for every step. Use when adding or reviewing a page, shared props, middleware, a list, a cache or rate limit, a queue, or when asked for query counts, response times or bundle sizes.
+description: Measuring and keeping Laravel for Rust pages fast — query budgets per page, feature flag queries (and why feature::all writes defaults on guest requests), what a database cache store costs, per-request memoisation, N+1 that tracing hides, "repeated" statements that read different rows, transaction spans, the database queue's index, several bcrypt hashes in one request, reading query counts from traces or Postgres logs, and reporting numbers for every step. Use when adding or reviewing a page, shared props, middleware, a list, a cache or rate limit, a queue, recovery codes or other hashed secrets, or when asked for query counts, response times or bundle sizes.
 ---
 
 # Laravel Rust: performance from the start
@@ -71,6 +71,9 @@ never pays for it.
   reset afterwards).
 - **Index decisions:** `EXPLAIN (ANALYZE, BUFFERS)` the framework's real query on a throwaway database
   (`CREATE DATABASE <name>`, drop it afterwards) with a realistic shape of data, before and after.
+- **Where a slow Inertia form spends its time:** in the browser, `performance.getEntriesByType('resource')` gives the
+  XHR's total `duration`. With a redirect back, that is the handler plus the following `GET`; time the `GET` alone by
+  loading the page, and the rest is the handler.
 
 ## 4. What hides an N+1 — and what only looks like one
 
@@ -95,6 +98,23 @@ never pays for it.
 - Image uploads: crop before resize (`crop_imm` then `resize_exact`); `resize_to_fill` on extreme aspect ratios is a
   CPU/RAM bomb (`laravel-rust-security` §8).
 - Use `laravel::task::spawn` for in-process concurrency, not `tokio::spawn` — the latter loses the request context.
+- **Several bcrypt hashes in one request: hash them side by side.** Symptom: a form that issues a set of hashed
+  secrets (recovery codes, backup codes, several tokens) takes seconds. The page keeps the old state the whole time,
+  and leaving it meanwhile brings the old state back. Cause: `hash::make` in a loop. Each call is one bcrypt at the
+  configured rounds (on a blocking thread), and the loop waits for each one in turn. With eight codes that took 4.8 s
+  in a debug build. Rule: hash with `laravel::task::map`, store the rows in one multi-row `insert`, and hash before the
+  transaction where you can. `task::map` needs owned items (a `Vec<String>`): a borrowing iterator held across the
+  `.await` breaks `Send` for the handler (`implementation of Send is not general enough` at the route). Keep bcrypt for
+  secrets under 112 bits (NIST SP 800-63B §5.1.2.2); only the order changes.
+
+  ```rust
+  let secrets: Vec<String> = codes.iter().map(|code| code[SELECTOR..].to_owned()).collect();
+  let verifiers = task::map(secrets, codes.len(), hash::make).await?;
+  db::table(TABLE).insert(rows_from(&codes, &verifiers)).await?;   // one statement, not one per code
+  ```
+
+  Test the shape, not the time: a `db::listen` test that expects exactly one `insert` stays stable on CI, a timing
+  assertion doesn't.
 - **Database queue: index `jobs (queue, id)`.** The worker asks for the oldest available jobs of one queue
   (`WHERE queue = $1 AND (available…) ORDER BY id LIMIT 5`). With the old index on `queue` alone, Postgres walks the
   primary key and skips every other queue's rows: a small queue behind 198 000 waiting jobs of another took 21.5 ms per
@@ -117,4 +137,5 @@ chunk size and gzip size.
 - [ ] Index in the migration for every new filter/sort; `EXPLAIN` for scans.
 - [ ] Database-cache costs of rate limits counted.
 - [ ] Slow side effects in jobs, bounded in total; database queue indexed on `(queue, id)`.
+- [ ] No `hash::make` awaited in a loop; a set of hashed secrets hashed with `task::map` and stored in one insert.
 - [ ] Code readable for people: domain names, short steps, framework forms, comments only for the why.
