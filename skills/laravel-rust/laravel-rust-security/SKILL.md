@@ -1,11 +1,11 @@
 ---
 name: laravel-rust-security
-description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, no lockout, per-IP budget against credential stuffing), second-factor and recovery-code storage, password checks that skip the throttle, host/IP fallbacks, hiding routes "like an unknown path", side paths that skip a verification step, password-field listeners, ending other sessions, secrets in logs and error texts, admin tools that touch the caller's own account, look-alike names (Unicode confusables), security headers and a strict nonce CSP with Inertia/Radix/Sonner/Vite (laravel-rust-security-headers), proving "no CSP violation" and CSP reports. Use when building or reviewing login, registration, password reset, 2FA, rate limiting, access gates, admin/MCP tools that change accounts, unique names people choose from, response headers/CSP/HSTS/CSP reports, or anything that logs request or mail data.
+description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, no lockout, per-IP budget against credential stuffing), second-factor and recovery-code storage, password checks that skip the throttle, host/IP fallbacks, hiding routes "like an unknown path", side paths that skip a verification step, password-field listeners, ending other sessions, tokens that outlive a password change through a build without the listener (security stamp), connections derived from the app's database URL (query parameters override the role), roles that open every database PUBLIC may connect to, a provisioning role that keeps the ADMIN OPTION, secrets in logs and error texts, admin tools that touch the caller's own account, look-alike names (Unicode confusables), security headers and a strict nonce CSP with Inertia/Radix/Sonner/Vite (laravel-rust-security-headers), proving "no CSP violation" and CSP reports. Use when building or reviewing login, registration, password reset, 2FA, rate limiting, access gates, API tokens and OAuth grants, admin/MCP tools that change accounts, unique names people choose from, provisioning tenant databases and roles (databases left open to PUBLIC, CREATEROLE's lasting ADMIN OPTION, secrets in SQL error texts), destructive clean-up that decides on what it read before its lock, per-tenant or read-only database connections, response headers/CSP/HSTS/CSP reports, Cargo features that leave out a listener, or anything that logs request or mail data.
 ---
 
 # Laravel Rust: security traps
 
-Checked against **laravel-rust 0.2.0** unless a rule names another version.
+Checked against **laravel-rust 0.3.0** unless a rule names another version.
 The framework skill `auth-and-authorization` stays the base; this skill adds what it misses.
 
 Before building anything new in this area, read the standard first (NIST SP 800-63B, OWASP ASVS/Cheat Sheets, RFCs)
@@ -26,6 +26,11 @@ a fixed window.
   tells people to retry while still locked.
 - For a hard ceiling combine a second, longer limit (`per_hour`) — and see 1.3.
 - Measure a lock in **one** script with timestamps per attempt; between two manual steps the bucket refills.
+- "Do X once the limit is used up" (`quota.remaining() == 0` after `attempt`, such as an event that mails the user)
+  fires again after **every** refill: with `per_hour(20)` and one try a minute, 11 times in an hour, up to 20 at one
+  try every 3 min; and 39 tries got through in those 60 minutes, not 20. For "at most once an hour" guard the
+  notice with its own key, `rate_limit::attempt(&format!("…-told:{holder}"), Limit::per_hour(1)).await?.is_ok()`,
+  and describe the limit as "n at once, then one every span/n", not "n an hour" (checked on laravel-rust 0.3.0).
 - In tests call `app.freeze_time()` before "n allowed, n+1 refused", otherwise elapsed time refills a slot and the
   test flakes. `app.travel(…)` then proves the refill.
 - In a browser check of a lock, send the burst in parallel and keep it running while the browser submits: 31
@@ -34,7 +39,7 @@ a fixed window.
 
 ### 1.2 Count the attempt *before* a slow check — the docs' `check`/`hit` login pattern is bypassable
 
-**Contradiction:** `rate-limiting.md` ("Counting only some attempts", still so in 0.2.0) shows a login with `check` →
+**Contradiction:** `rate-limiting.md` ("Counting only some attempts", still so in 0.3.0) shows a login with `check` →
 verify password → `hit` on failure. **Symptom:** sequentially the lock works after 5 tries; 20 parallel requests all
 get "wrong password". **Cause:** `check` only reads; bcrypt takes ~1 s, and every request in that window sees a free
 counter.
@@ -120,7 +125,7 @@ See `laravel-rust-inertia`.
 
 ### 3.1 A convenience rule next to your own throttled check bypasses it
 
-`#[validate(current_password)]` (0.1.4 to 0.2.0) only compares the hash — no throttle. If the app has its own
+`#[validate(current_password)]` (0.1.4 to 0.3.0) only compares the hash — no throttle. If the app has its own
 throttled `current_password::confirm`, the framework rule must appear nowhere else (`rg 'current_password' src` after
 each change). Same for any second way to do a protected thing (two "you can't remove your own rights" checks that
 drift apart; a handler that saves directly while the action has the guard). A second path is a silent hole.
@@ -151,8 +156,15 @@ if changed == 0 {
 }
 user.name = input.name; // the in-memory model is NOT updated by a query update — mail::to(&user) would use the old name
 ```
-A green Rust race test (`tokio::join!` of two requests) proves nothing — the test app may serialise them. Prove a race
+A green Rust race test (`tokio::join!` of two requests) proves nothing — the test app may serialize them. Prove a race
 with a row held by `SELECT … FOR UPDATE; SELECT pg_sleep(6);` in psql while two real requests run.
+
+For a counter that crosses a threshold (lock an account after 100 failures, send one notice), holding the row with
+`FOR UPDATE` isn't enough: the waiting tries run one after another once it is free, and the race never shows. Let a
+held transaction (`db::begin()`) write the increment that reaches the threshold itself and commit late (300 ms),
+while several tries run in parallel (`laravel::task::try_join!`); expect the consequence exactly once. Counter-proof:
+drop the threshold condition from the `WHERE` of the stopping `UPDATE`, and the test must turn red
+(laravel-rust-authentication 0.13.0 on laravel-rust 0.3.0).
 
 ### 3.4 A changed password hash is not a new password
 
@@ -164,7 +176,7 @@ test accounts with the app's cost factor, or the first login changes the state.
 ### 3.5 `destroy_others` does nothing for file/redis sessions
 
 `SessionStore::destroy_others` has a no-op default; only `DatabaseStore` and `MemoryStore` override it (0.1.4 to
-0.2.0). On file/redis only the password fingerprint protects — i.e. only on a password change. To end someone's
+0.3.0). On file/redis only the password fingerprint protects — i.e. only on a password change. To end someone's
 sessions without a password change (admin 2FA reset), delete by `user_id` yourself, and refuse with a clear error on a
 driver other than `database` instead of silently leaving sessions alive. Before relying on a framework default
 method, check which implementations actually override it.
@@ -193,6 +205,39 @@ laravel::context::add("api_token_id", token.id); // for the logs only
 Test both ends: a job (`dispatch_sync`) from a request let in by a token finds none, and a value written into the
 context under the old key lets nothing in. Counter-proof: reading from the context again turns both red.
 
+### 3.7 Revoking on an event fails open when a build leaves the listener out — check a security stamp when reading
+
+**Symptom:** a listener on `PasswordChanged` revokes the account's API tokens (and OAuth grants end with them). The
+app has a Cargo feature that leaves API tokens out. A build without it sees the new password, has no listener and
+revokes nothing; the next build with the feature takes the old token again, and an agent refreshes its grant. Same
+for any consequence that lives only in code a feature (or a switched-off module) removes.
+**Cause:** revoke-on-event is fail-open: the consequence happens only if the code that knows the tokens runs at the
+moment of the event. Rows survive in the database whatever code is built.
+**Standard:** ASP.NET Identity's security stamp; OAuth 2.0 Security BCP, RFC 9700 §4.14.2 (refresh tokens end on a
+password change).
+**Rule:**
+- Keep one timestamp per account, `credentials_changed_at`, written in the **core** of the app (no `cfg`) by
+  listeners for every event that should end access: new password (reset and change), a second factor reset by an
+  admin, sessions ended by an admin or the console. Not for the person's own e-mail change or own 2FA setup.
+- Check it whenever a token is **read**: the token guard refuses a token whose `created_at < stamp`; the OAuth
+  refresh and code exchange refuse a grant/code given before it (`invalid_grant`, revoke the grant with its own
+  reason). laravel-rust-api-tokens 0.5.1 asks the holder through `HasApiTokens::tokens_valid_since()` (default
+  `None`, so implement it), laravel-rust-oauth 0.4.1 uses the same method. An enum that wraps several holder kinds
+  must delegate it, or the default `None` fails open again.
+- Use a strict `<`: a token made in the same request right after the change must keep working. DB time columns keep
+  microseconds, `Timestamp` nanoseconds; test the boundary with the stamp set to the token's own `created_at`.
+- In tests, set the stamp with the app clock (`laravel::now()`), not SQL `now()`: inside the test transaction
+  Postgres `now()` is the transaction's start, earlier than the token, and the test proves nothing.
+- Backfill the column in its migration only from data that is really there (e.g. the latest matching row of a
+  security log), and document what the log's retention misses.
+- Keep the immediate revoke listener as tidying; the stamp is the guarantee. Show tokens from before the stamp as
+  expired on the token pages, so the UI says what the guard does.
+- Test the build sequence directly: write the stamp and leave the token row (what the build without the feature
+  does), then in the full build expect 401 for the token and `invalid_grant` for the refresh; counter-proof with
+  `tokens_valid_since` returning `None` turns both red.
+
+(laravel-rust 0.3.0, laravel-rust-api-tokens 0.5.1, laravel-rust-oauth 0.4.1.)
+
 ## 4. Request data you can't trust
 
 ### 4.1 `request.host()` falls back to `localhost`
@@ -204,6 +249,27 @@ convenience accessor with a fallback (`ip`, `scheme`): read the fallback, test w
 The kernel strips `forwarded`/`x-forwarded-*` from untrusted peers before any middleware — "no proxy header" does not
 prove "no proxy". List your proxies explicitly in `trust_proxies`; versions before 0.1.6 had a security bug with
 `trust_proxies("*")` — never run those.
+
+### 4.1b A host check against DNS rebinding works in every environment and reads the host itself
+
+**Symptom:** an endpoint that local tools reach on `localhost` (an MCP server) is meant to refuse a page on another
+site that points its own name at the server. The framework's `TrustHosts` is off in `local` and `testing`, exactly
+where such tools run, and `request.host()` turns a missing or broken `Host` into `localhost`.
+**Standard:** MCP Streamable HTTP transport ("servers MUST validate the Origin header … to prevent DNS rebinding"),
+RFC 9110 §7.2 (one `Host`), RFC 3986 §3.2 (authority, user info).
+**Rule:**
+- Check in every environment, before anyone signs in, and answer `403`.
+- Read `X-Forwarded-Host` (the kernel leaves it only from trusted proxies), else exactly one `Host`, else the URI
+  authority (HTTP/2). Refuse no host, `Host` twice, user info (`@`) and anything that doesn't parse.
+- Compare the bare name: port removed (`[::1]:8080` keeps its brackets), one trailing dot removed, case ignored.
+  Allow the host of `APP_URL`, the loopback names and the configured ones, with `*` for any and `*.x` for
+  subdomains only, as `trust_hosts` does.
+- Log a refusal with the host it named, or say that none could be read; an empty `host=""` field tells an
+  operator nothing.
+- Trust every proxy (`trust_proxies(["*"])`) only where the application is reachable through the proxy alone, or
+  anyone forwards the host they like.
+
+(laravel-rust-mcp-access 0.7.0 on laravel-rust 0.3.0.)
 
 ### 4.1a The trusted-proxy list belongs to the installation, not the code
 
@@ -232,14 +298,16 @@ the internal path read `into_http().uri()`. Test bypasses with raw requests thro
 Every write in a test passes `PreventRequestForgery` via the fetch-metadata path; the token path is never exercised.
 Test it explicitly with `.header("sec-fetch-site", "same-site")`. `X-XSRF-TOKEN` expects the **encrypted** cookie
 value, URL-decoded — the test client's `response.cookie()` returns the decrypted value, so read `set-cookie` yourself.
-Real browsers over HTTPS rarely see a 419 at all; an expired session redirects silently to login. Secure cookies are
-not stored by curl over plain http: probe over HTTPS before calling a 419 a finding.
+Real browsers over HTTPS rarely see a CSRF refusal (`403` with `X-CSRF-Error`, 0.2 and older `419`) at all; an
+expired session redirects silently to login. Secure cookies are not stored by curl over plain http: probe over HTTPS
+before calling such a refusal a finding.
 
-### 4.4 `Redirect::back()` follows the raw `Referer`
+### 4.4 `Redirect::back()` and the `Referer`
 
-`Redirect::back()` uses the `Referer` header unchecked (0.1.5 to 0.2.0), then the session's previous URL. Behind
-`PreventRequestForgery` only same-origin writes reach it, so it is not exploitable there — but never call `back()`
-from a `GET` handler or a CSRF-exempt route; redirect to a named route instead.
+`Redirect::back()` took the `Referer` header unchecked up to 0.2.0; since 0.3.0 it takes it only from the same
+origin, then the session's previous URL, then `/`. On 0.2 and older never call `back()` from a `GET` handler or a
+CSRF-exempt route. On any version, a `back()` whose target matters (after a form that changed something) is better a
+redirect to a named route: the previous URL below is easy to get wrong.
 
 Without a `Referer` (pages with `Referrer-Policy: no-referrer`, fetches, some privacy settings) `back()` returns
 the session's previous URL. `StartSession` records it for every `GET` that matched a route and is neither ajax
@@ -249,17 +317,106 @@ not ajax — `X-Requested-With` also makes `expects_json()` true and turns error
 no per-route exemption and `set_previous_url` is crate-private; the key is `_previous.url`
 (`Session::previous_url()` reads it).
 
+### 4.5 A connection derived from the app's database URL keeps its query, and the query wins
+
+**Symptom:** a per-tenant connection (or a read-only role) is made from the app's `DATABASE_URL` with
+`url::Url::set_username`, `set_password` and `set_path`; a unit test on the URL text is green. Yet
+`SELECT current_user` on that connection names the **central** role: the app's URL was
+`postgres://db/central?user=app&password=…`.
+**Cause:** `set_*` changes only the user info and the path; the query stays. The framework's own PostgreSQL URL
+parser (laravel-rust-database 0.3, `parse_postgres_url`, which feeds tokio-postgres; not sqlx) reads the URL parts
+first and the query **after** them, as libpq does: `user`, `password`, `dbname`, `host` (also a Unix socket path),
+`port`, `options`, `sslcert`/`sslkey` override what the code set. It ignores unknown keys silently and reads no `PG*`
+environment variables. With `?dbname=` the derived
+connection opens the central database, which PUBLIC may connect to by default.
+**Rule:**
+- Don't carry the query over blindly. Keep only parameters the driver reads and that are harmless (`sslmode`/`ssl-mode`, `sslrootcert`,
+  `application_name`, `statement_cache_capacity`/`statement-cache-capacity`; `ssl-ca` and `ssl-root-cert` are MySQL
+  or nothing to it, so listing them only hides a CA that is never used), check them with the same `url` query
+  parser the driver uses (it decodes `%75ser` to `user`), and refuse to start when the base URL names `user`, `password`, `dbname`, `options`,
+  `sslcert` or `sslkey` in its query. Decide on purpose whether `init_sql` of the base connection belongs to the
+  derived one.
+- Test the behavior, not the string: over the derived connection, `SELECT current_user, current_database()` must
+  give its own role and database, with the base URL carrying credentials in its query. A test that connects with
+  hand-built credentials (to prove "role A can't open B") says nothing about the code's connection.
+
+(laravel-rust 0.3.0.)
+
+### 4.6 A format rule that lets "anything else" through skips the character check
+
+**Symptom:** a field that only gets its own format rule (here a VAT number: strict pattern for EU prefixes, free text
+for every other) answers `500` to a value with a NUL byte, and stores a right-to-left override or a zero-width space
+unchanged. Every other text field of the same form refuses both as a field error.
+
+**Cause:** the format rule normalizes (strips spaces, dots, dashes, upper-cases) and accepts the "other" branch as it
+is. Normalizing is not filtering: control and format characters survive it. Postgres refuses NUL in `text`/`varchar`
+on the insert, so the error surfaces as a database failure, not as a validation error. The same input struct behind an
+MCP tool has the same hole.
+
+**Rule:** every free-text field gets the app's printable-text rule (no `Cc`/`Cf` characters) **in addition** to its
+format rule, including fields whose format rule "mostly" pins the characters down. In the invalid-input test of each
+such field, send a NUL and a U+202E once each and expect a field error, not a 500 and not a stored value.
+
+(laravel-rust 0.1.5 to 0.3.0, Postgres 17/18.)
+
+**Check the length of what you store, not of what was typed.** A rule `max_length(20)` on the input, then a
+normalizer that upper-cases (`char::to_uppercase`), lets `ß` (→ `SS`) or `ﬃ` (→ `FFI`) grow past the column:
+12 × `ß` passes validation and the insert answers `500`. Validate the normalized value (length and allowed
+characters), or make the rule run on it. Same for `to_lowercase` on addresses (`İ` → `i̇`).
+
+### 4.7 A role that may only sign in still opens every database `PUBLIC` may connect to
+
+**Symptom:** a tenant's role is made `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`, its own database gets
+`REVOKE CONNECT, TEMPORARY … FROM PUBLIC`, and the test "role A can't open B's database" is green. Yet the role opens
+the central database, `postgres` and `template1`. There it makes TEMP tables, reads the catalog (every database, table
+and column name, function sources) and calls every function `PUBLIC` may execute. On a database first created before
+PostgreSQL 15, `PUBLIC` may also create objects in `public` (the search_path attack of CVE-2018-1058).
+**Cause:** PostgreSQL grants `CONNECT` and `TEMPORARY` on every new database to `PUBLIC`. Revoking it on the tenant's
+database closes only that one. `dblink`, `postgres_fdw`, `pg_read_file` and `COPY … TO` a file stay refused, as they
+need a superuser or a `pg_*` role.
+**Rule:**
+- Close every database on the server that tenants mustn't open, after granting `CONNECT` to the roles that use them:
+  `GRANT CONNECT ON DATABASE app TO app, provisioner; REVOKE CONNECT, TEMPORARY ON DATABASE app, postgres, template1
+  FROM PUBLIC;`. Point the provisioning URL at a database it was granted (the app's), not at `postgres`.
+- Let the code refuse instead of trusting the setup: before making a tenant, `SELECT datname FROM pg_database WHERE
+  datname IN (<central>, 'postgres', 'template1') AND datallowconn AND has_database_privilege('public', oid,
+  'CONNECT')` must find nothing.
+- Say in docs what the code ensures ("opens no other tenant's database"), not more ("no other database").
+- Test with the tenant's real credentials against the central database, `postgres` and `template1`.
+
+(PostgreSQL 18, laravel-rust 0.3.0.)
+
+### 4.8 A role with `CREATEROLE` keeps the `ADMIN OPTION` on every role it made
+
+**Symptom:** a provisioning role (no superuser, `CREATEDB CREATEROLE`) makes a tenant's role, takes it on with `GRANT
+tenant TO CURRENT_USER` to make the database the tenant's, and gives it up with `REVOKE tenant FROM CURRENT_USER`. A
+test proves it can't open the tenant's database afterwards. Yet one `GRANT tenant TO CURRENT_USER` again, or `ALTER
+ROLE tenant PASSWORD '…'`, opens every tenant's database.
+**Cause:** from PostgreSQL 16 on, the creator of a role gets a membership `WITH ADMIN OPTION`, granted by the bootstrap
+superuser. `REVOKE` removes only the creator's own grant. `REVOKE ADMIN OPTION FOR …` fails with "permission denied to
+revoke privileges granted by role postgres", and `createrole_self_grant` changes nothing. Without the ADMIN OPTION the
+role couldn't drop or alter the role either, so clean-up needs it.
+**Rule:** treat the provisioning credentials like a superuser's. Give them only to the console and the central worker,
+never to the web process or a tenant's process (`remove_env` when starting one), and say so in the docs. Giving the
+role up after use only prevents opening a tenant's database by accident; don't call it a boundary. Reviewing:
+`SELECT r.rolname, m.admin_option, g.rolname AS grantor FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid
+JOIN pg_roles g ON g.oid = m.grantor WHERE m.member = 'provisioner'::regrole`.
+
+(PostgreSQL 16–18.)
+
 ## 5. "Like a path that doesn't exist"
 
 **A 404 protects nothing by itself.** It only hides that something exists; the real protection is the check behind
 it (auth, policy, gate). Use 404 where existence must not leak (other tenants' records, switched-off modules,
-developer tools), but never instead of authorisation — and if you promise "indistinguishable", every difference
+developer tools), but never instead of authorization — and if you promise "indistinguishable", every difference
 below is a leak.
 
-**The unknown-path answer depends on the fallback (starter since 0.1.5, laravel/rust#96):** the web fallback is
-registered `.without_middleware::<PreventRequestForgery>()`. Before, a POST to an unknown URL got 419 "Page Expired"
-instead of 404 — a hidden route that runs CSRF answers 419 where an unknown path answers 404 (seen: `DELETE`/`POST` on
-hidden tool routes → 419, unknown path → 404). Apps scaffolded before 0.1.5 must add this to their fallback.
+**The unknown-path answer depends on the method (laravel-rust 0.3.0):** fallbacks handle only `GET` and `HEAD`; any
+other method on an unknown path gets a plain `404` without the fallback and its middleware (no session cookie, no
+CSRF). A hidden route that runs CSRF answers a write without a token with `403` (`TokenMismatch`, header
+`X-CSRF-Error: token-mismatch`; 0.2 and older: `419`) where an unknown path answers `404` — seen: `DELETE`/`POST` on
+hidden tool routes. The starters' `.without_middleware::<PreventRequestForgery>()` on the web fallback (since 0.1.5,
+for the same reason) is no longer needed and may go.
 
 **The debug error page names the route:** the router picks the route before the `web` middleware runs; with
 `APP_DEBUG=true` a 500 (panic in the gate, session store down) shows `Handler <crate>::…` and `URI /internal/path`,
@@ -267,11 +424,16 @@ an unknown path shows `/{fallback}`. Never run `APP_DEBUG=true` where strangers 
 
 A route that should answer rejected callers exactly like an unknown path is hard to get right:
 - Route middleware runs **after** the `web` group: `StartSession` already set `XSRF-TOKEN`/session cookies, CSRF
-  already answered 419 to a POST. An `abort!(404)` there differs in headers.
-- Without an app fallback the framework answers non-GET with `Allow: GET,HEAD`; with an app fallback inside `web`,
-  session and CSRF run. Since 0.1.5 the starter's fallback has `.without_middleware::<PreventRequestForgery>()`.
+  already answered 403 to a POST. An `abort!(404)` there differs in headers.
+- An unknown `GET` runs the app's fallback inside `web` (session cookies); an unknown write runs nothing (0.3.0). A
+  hidden route must match both, per method.
 - The router picks the route before middleware; with `APP_DEBUG=true` the error page of a 500 names the handler and
   URI.
+- A wrong method on a hidden route never reaches any of that: the router answers `405 Method Not Allowed` with an
+  `Allow` header (and `OPTIONS` with `Allow`) before route middleware and before the fallback, so `POST` on a GET-only
+  hidden page says it exists. Hide it in a **global** middleware that turns a 405, or an `OPTIONS` answer with
+  `Allow`, under the hidden prefix into the real unknown-path answer; and give each write-only route under the prefix
+  a GET twin that aborts 404, or the GET itself answers 405. Checked against laravel-rust 0.3.0.
 
 **Rule:** don't imitate the answer — let the real unknown-path answer be produced, and reject before any middleware
 that answers itself (CSRF, throttle). Compare status, header names (minus `date`/`x-request-id`) **and** body bytes
@@ -306,6 +468,15 @@ query, encoded query, sub-route with trailing slash, unknown sub-path, internal 
 body, header names **and** where `back()` goes afterwards (map the twin's URL back before comparing). Collect all
 differences and fail once with the list. Prove each guard by mutation: removing it must turn the table red.
 
+### 5.3 A link that names a record by model binding counts the records
+
+**Symptom:** a signed link such as `/profile/email/{user}/confirmation` answers an unknown id with 404, but another
+account's id with the page "link invalid". A signed-in stranger can walk the ids and learn which accounts exist.
+**Cause:** route-model binding looks the row up and 404s before the handler compares it with the signed-in user.
+**Rule:** where the id only has to match someone, take it as a plain number (`Params(id): Params<i64>`), check the
+signature first and compare the number with the signed-in account; never look it up. Test the unknown id and the
+foreign id for the same answer. Checked against laravel-rust 0.3.0.
+
 ## 6. What ends up in logs
 
 - The default `MAIL_MAILER=log` writes `to`, `cc`, `subject`, `text` (and `html` at debug) as fields under
@@ -324,6 +495,21 @@ differences and fail once with the list. Prove each guard by mutation: removing 
 - Request lines log at `info` only with `APP_ENV=local`, at `debug` otherwise — but the reverse proxy's access log
   still records every path. Tokens in the path (`/reset-password/{token}`) land there; shorten that log for such
   routes.
+- **A secret in an outgoing URL's path needs `.redact_url()`.** The HTTP client strips only user info and the query
+  from what it records; the path stays in the `http_client` span (`url`, `url.full`, at `info`, so an OpenTelemetry
+  exporter gets it) and in the `debug` line under `laravel::http::client`. Dead man's switch pings
+  (`https://hc-ping.com/<uuid>`), Slack/Discord webhooks and similar carry their key in the path: call
+  `client::get(url).redact_url()` (the docs' "redact_url" section), and don't promise "logged without its URL" when
+  only your own `warn!` leaves it out. Prove it with a test that installs a `tracing_subscriber` at `DEBUG` around
+  the call and asserts the path is absent; counter-proof: without `.redact_url()` it turns red (laravel-rust 0.3.0,
+  laravel-rust-client 0.3.0).
+- **The framework's database error names the statement.** Its text ends in `(Connection: …, Driver: PostgreSQL,
+  SQL: <statement>)`, and that text reaches the log, the console and a job's failure. A statement that carries a
+  secret inline (a role's password in `CREATE ROLE … PASSWORD '…'`, which can't be bound) leaks with it. Report only
+  the database's own words, `error.downcast_ref::<db::DatabaseError>()` and its `Display`, and give a role's password
+  only as a SCRAM verifier (`postgres_protocol::password::scram_sha_256`), never in clear: a server with
+  `log_statement = ddl` keeps the statement too. Test it: make the statement fail (a role of that name exists) and
+  assert the output contains neither `SCRAM-SHA-256` nor `CREATE ROLE` (laravel-rust 0.3.0).
 
 ## 7. Admin and API tools that change accounts
 
@@ -373,7 +559,7 @@ framework docs:
    }
    ```
 
-MCP tools: load and authorise the record before `arguments::<T>(input)`. Probe: compare *hidden + invalid input* with
+MCP tools: load and authorize the record before `arguments::<T>(input)`. Probe: compare *hidden + invalid input* with
 *missing id + invalid input*, not just valid input, and do a counter-proof (move `validate` back above `authorize`;
 the probe must turn red).
 
@@ -397,16 +583,122 @@ the wrong one. A `unique` rule or index compares bytes and lets it through.
 
 (laravel-rust-permissions 0.2.2 on laravel-rust 0.2.0.)
 
+### 7.3 "May grant" has to count what is stored but dormant
+
+**Symptom:** permissions of a switched-off module stay stored on roles and accounts and grant again once the module
+is back on. A "you may only grant/take what you hold" check that compares only what grants *now* lets a role manager
+give themselves a role carrying such a permission (it fires the moment the module is switched on) or delete a role
+that takes it from its holders. No test catches it while every test runs with all modules on.
+**Rule:** keep two sets per holder: what grants now (for `has_permission`) and what grants now *or once its group is
+on* (for giving, taking, "may change this account"). Compare the second on both sides: what the role or account
+stores, and what the actor holds through roles or directly. A system/super role counts with the dormant ones too.
+Show stored dormant permissions in the forms ticked and disabled (no `name`, so a save never sends them). Never let
+the "kept for yourself" (anti-lockout) check use the dormant set: it is about what grants now.
+**Probe:** test with a catalog that has a group switched off; counter-proof against the old check.
+**In the app, after upgrading to a check that counts dormant permissions** (laravel-rust-permissions 0.6.1/0.7.1):
+a form never offers a dormant permission, and naming it directly is already refused as undeclared, so the way in is
+through a *role* that stores it: giving that role to a person or service account, or deleting it. Write the probe that
+way, in the browser and through tokens. Expect existing tests to turn red where an actor without the dormant permission
+changes an account that holds it (now 403 "holds permissions you don't"): those tests encoded the hole, so give the
+actor the permission there and add the refused case beside it. Frontend fixtures of `UserAccess` need the new
+`switched_off` field.
+
+### 7.4 One lock order everywhere: row lock first, then the advisory lock
+
+**Symptom:** `ERROR: deadlock detected` (40P01) when an HTTP handler that takes `lock_for_update()` on a row and then
+`pg_advisory_xact_lock` runs at the same moment as library code that takes the advisory lock first and then writes the
+same row. Postgres aborts one side; nothing hangs, but one request fails.
+**Rule:** every path that takes both locks takes them in the same order. If the public API (`delete_as`) can run
+without the handler's row lock, take the row lock inside it before the advisory lock, or document the order.
+**Proving a race:** `#[laravel::test]` runs inside one transaction, so two requests in a test never run concurrently.
+Prove the lock order by the recorded statements (`db::listen`), and the race itself with two `psql` sessions against
+a throwaway database (one sleeps inside its transaction).
+**Limit:** one order per transaction holds only for one row. Code that changes two rows in one transaction (row A,
+advisory, row B) still deadlocks against a change of B alone; document "one change per transaction" or lock all rows
+first.
+
+(laravel-rust-permissions 0.6.1/0.7.0 on laravel-rust 0.3.0.)
+
+### 7.5 Check what you read under the lock, not what you read before it
+
+**Symptom:** the route refuses to take a permission the actor doesn't hold, but the same change from the library's
+public API (`update_as`, `delete_as`, an MCP tool) lets it through when someone else grants that permission at the same
+moment. The recorded statements show the read of the current state *before* `begin`/the first savepoint.
+**Cause:** the API reads `before`, runs the "may grant / may take" check on it, and only then opens the transaction and
+takes the row lock. A change committed in between is overwritten or deleted unchecked; the event's `before` is stale
+too (wrong audit entry).
+**Rule:** every check that compares against stored state reads that state after the row lock, in the transaction that
+writes: lock, read, check, write. A handler that does it right doesn't make the shared function right; give the API
+the same order or route the handler through it.
+**Probe:** in the recorded statements, the read of the stored state comes after `... for update`; the race itself with
+two `psql` sessions (one reads, sleeps, writes; the other grants in between).
+
+**The same with an advisory lock taken by `try`, before something is destroyed.** A clean-up command for records left
+half made (`discard` of a tenant still `provisioning`) read the status, then took the run's advisory lock with
+`pg_try_advisory_xact_lock`, and dropped database, role and row. A run that set `active` and ended its lock between
+the two was destroyed whole, a few rounds into a probe with offsets of 0–4 ms. **Rule:** after taking the lock, read
+again (`SELECT status … FOR UPDATE` in the lock's own transaction) and decide only on that read; let the run set its
+final state in the transaction that holds its lock, so the lock ends with the state. Probe: a connection that holds
+the same lock, sets the final state and commits while the clean-up starts, looped with growing offsets; it must never
+succeed (laravel-rust 0.3.0, PostgreSQL 18).
+
+### 7.6 A package hook that gets only the account can't see what the token narrowed
+
+**Symptom:** an app narrows a token (a super admin's everyday token acts without super-admin powers) and its own
+tools honor that, but a package's viewer or policy hook still shows what the token should hide: over MCP, such a
+token read the other super admins' entries in the audit log.
+**Cause:** the hook receives the account, not the request or the token (`AuditViewer::may_read_audit(&self)`,
+`hidden_in_audit(&self)`); `is_super_admin()` on it is the account's, not the token's.
+**Rule:** wherever a package hands you only the account, ask the request's token yourself
+(`laravel_rust_api_tokens::current_token().await`, request-scoped; OAuth access tokens are API tokens too) and
+apply the same narrowing, or have the package pass the request. Test with the narrowed token of a privileged
+account, not only with an unprivileged one. Checked against laravel-rust 0.3.0, laravel-rust-audit 0.9.2 and
+laravel-rust-api-tokens 0.6.2.
+
 ## 8. Uploads
 
 `image::resize_to_fill(256, 256)` on a 500×1 PNG scales to 128 000×256 first: a 132-byte upload burns 12 s CPU and GBs
-of RAM; decoder pixel limits don't apply after decoding. Crop to the centred square (`crop_imm`) first, then
+of RAM; decoder pixel limits don't apply after decoding. Crop to the centered square (`crop_imm`) first, then
 `resize_exact`. Think about the cost *after* decoding, and test with real, valid images just over the limit — a faked
 header fails for the wrong reason.
 
+**Limits per upload are not limits per server.** Decoder caps (`max_image_width/height`, `max_alloc`) bound one
+request; nothing bounds how many decode at once. A 4096² PNG of one color is ~49 KB on the wire and ~50 MB decoded,
+plus a copy for the crop and one for `to_rgba8`. Twenty parallel uploads from one ordinary account took a 1 GiB
+process to the OOM killer; one after another stayed at ~160 MiB. `spawn_blocking` runs them all.
+**Rule:** put a semaphore (1–2 permits) around decoding, throttle uploads per account *before* decoding (but after the body is read, see below), set the
+pixel cap near what the client really sends (a crop dialog sending 512² needs no 4096²), and give the service a
+`MemoryMax=` so a spike can't take the database on the same host with it. Test with N parallel valid images, not one
+(laravel-rust 0.3.0, image 0.25).
+
+**The permit belongs to the blocking task, not to the request.** Symptom: the semaphore says two, yet more decode at
+once. Cause: `let _turn = SEM.acquire().await?; spawn_blocking(..).await` holds the permit in the request's future.
+When the client disconnects, the server drops that future and frees the permit, but `spawn_blocking` cannot be
+canceled and keeps decoding; eight uploads aborted after 2 ms ran eight decodes side by side. Rule: move the permit
+into the closure (a `static` semaphore gives `SemaphorePermit<'static>`, which is `Send`; otherwise `acquire_owned`
+on an `Arc`), and test it by canceling `render` with `tokio::time::timeout` and asserting no permit came back while
+the work still runs.
+
+```rust
+let turn = DRAWING.acquire().await?;
+spawn_blocking(move || {
+    let _turn = turn; // released when the decoding ends, not when the request does
+    draw(&upload)
+})
+.await?
+```
+
+**Refuse an upload after its body is read, not before.** Symptom: the throttle message never shows in the browser;
+the form says the upload failed, while `curl` gets a clean 302/422. Cause: a route middleware that answers before the
+handler reads the multipart body (`invalid!` or `Throttle` → 429) makes the server respond and close while the browser
+is still sending. curl waits on `Expect: 100-continue` and never notices; Chrome sends without it, its XHR ends with no
+status, and Inertia calls neither `onSuccess` nor `onError`. Rule: count uploads in the handler, after `Valid<T>` has
+read the body (bounded by `LimitUploads`, 16 MB by default, and the field's `max_kilobytes`) and before the expensive
+work. Reproduce upload error paths in a real browser, never only with curl (laravel-rust 0.3.0).
+
 ## 9. Response headers and a strict CSP
 
-**Use the package:** `laravel-rust-security-headers` (crates.io, 0.1.0 on laravel-rust 0.2.0) sends everything below
+**Use the package:** `laravel-rust-security-headers` (crates.io, 0.3.0 on laravel-rust 0.3.0) sends everything below
 from one provider: nonce CSP for scripts and styles without `'unsafe-inline'`, HSTS (HTTPS only, never `local`),
 Referrer-/Permissions-Policy, COOP, CORP, `frame-ancestors` + `X-Frame-Options`, `no-store` on the `web` group,
 report-only and a report route. Apps register `SecurityHeadersServiceProvider` and wire the frontend as in 9.3; they
@@ -416,7 +708,7 @@ into, so they still apply to reviews and to anything outside the package.
 ### 9.1 The framework sets only two headers
 
 `SecurityHeaders` (global) adds `X-Frame-Options: SAMEORIGIN` and `X-Content-Type-Options: nosniff` — nothing else,
-in 0.1.5 **and** 0.2.0. No CSP, HSTS, `Referrer-Policy`, `Permissions-Policy`, COOP/CORP, no `Cache-Control` on HTML.
+from 0.1.5 to 0.3.0. No CSP, HSTS, `Referrer-Policy`, `Permissions-Policy`, COOP/CORP, no `Cache-Control` on HTML.
 Two answers never reach any middleware and carry none of an app's headers: the health route (`/up`), and — outside
 `APP_ENV=local` — the framework's `400` for an unknown `Host`. Measure the real response (`curl -skD - <url>`) on a
 page, an Inertia XHR (`X-Inertia: true`), a JSON error, a 404 and a static file, and check which headers the proxy
@@ -425,14 +717,14 @@ adds — usually none.
 ### 9.2 HSTS belongs in the app (or a shared package), not in the proxy config
 
 One way for every app, whatever runs in front (Caddy, nginx, a PaaS), testable in a feature test. Send it only when
-the request was HTTPS (`request.is_secure()`, which honours `X-Forwarded-Proto` only from `trust_proxies`) and never
+the request was HTTPS (`request.is_secure()`, which honors `X-Forwarded-Proto` only from `trust_proxies`) and never
 with `APP_ENV=local`; make `max-age`, `includeSubDomains` and `preload` configurable (preload off by default). The
 proxy then only terminates TLS and sets **no** security headers of its own, or they arrive twice and may contradict.
 The CSP can't live in the proxy anyway: its nonce changes per request and has to reach the template.
 
 ### 9.3 A nonce CSP works without `'unsafe-inline'` — for scripts and styles
 
-Framework building blocks (0.1.5 and 0.2.0): `view::use_csp_nonce(&nonce)` per request in a middleware; `vite(..)`,
+Framework building blocks (0.1.5 to 0.3.0): `view::use_csp_nonce(&nonce)` per request in a middleware; `vite(..)`,
 `vite_react_refresh()` and the dev reload script then render `nonce="…"` themselves; templates read
 `{{ csp_nonce() }}`. Inertia v3 page data is `<script data-page type="application/json">`, which is never executed
 and needs no nonce.
@@ -443,7 +735,7 @@ server injects — no `html.cspNonce` needed. Read it in `app.tsx` as `document.
 'meta[property="csp-nonce"]')?.nonce`: browsers hide the attribute after load, `getAttribute('nonce')` is `""`. Don't
 put the nonce in a `content` attribute, where any script on the page can read it.
 
-| Source of inline code | Behaviour | Fix |
+| Source of inline code | Behavior | Fix |
 |---|---|---|
 | Theme script in the root template (dark mode before paint) | inline `<script>` | `<script nonce="{{ csp_nonce() }}">` |
 | Inertia v3 progress bar / dialog | inserts `<style>`; reads `nonce` from its config | `createInertiaApp({ nonce, … })` with the meta tag's nonce |
@@ -493,8 +785,16 @@ fills an element after inserting it needs the empty-string hash too.
   `api_prefix("")`.
 - Paths hold secrets (`/reset-password/{token}`): log only the first path segment of the page and only the origin of
   a blocked URL; cap body size and rate.
-- A route that sends its **own** `Content-Security-Policy-Report-Only` (to try a new policy) counts as having its own
-  policy and gets no enforced one from the package; set both on such a route.
+- A route that sends its **own** `Content-Security-Policy-Report-Only` (to try a new policy) must still get the
+  enforced policy: up to laravel-rust-security-headers 0.2.x it got none, from 0.3.0 the package adds it. Only a
+  route's own `Content-Security-Policy` decides alone.
+- A report is the sender's text. Before logging, replace control characters (`char::is_control`), the line and
+  paragraph separators U+2028/U+2029 and the UAX #9 direction controls (U+061C, U+200E/F, U+202A–202E, U+2066–2069) so a
+  report can't forge or hide a line, and drop
+  `user:password@` from reported URLs. **Parse first, cut second:** cutting each value to N characters before
+  splitting the URL leaves a long password without its `@`, and the "origin" then is `https://user:secret…`. Take
+  origin/first segment of the whole value, then cap and clean the result; test with a password longer than the cap
+  (laravel-rust 0.3.0).
 
 ### 9.6 Rating and cost
 
@@ -566,19 +866,31 @@ Checked with **webauthn-rs 0.6.2** and laravel-rust-authentication 0.4.0.
 - [ ] Ending sessions checks the session driver.
 - [ ] Authentication facts live in request-local state (`#[laravel::once]` slot), never only in context values that
       jobs inherit.
-- [ ] No access decision on `host()`/`ip()` fallbacks; trusted proxies per installation from the environment, no
+- [ ] Access that should end on a new password, admin 2FA reset or ended sessions is refused at read time against a
+      security stamp written in the core (no `cfg`); not only revoked by a listener a build can leave out; strict `<`
+      and the build sequence tested.
+- [ ] No access decision on `host()`/`ip()` fallbacks; an anti-rebinding host check runs in every environment; trusted proxies per installation from the environment, no
       private /12 or /8; no `Redirect::back()` outside CSRF-protected writes.
+- [ ] Connections derived from the app's database URL drop or refuse `user`/`password`/`dbname`/`options` in its
+      query; a test checks `current_user`/`current_database()` over the derived connection.
 - [ ] "Hidden" routes compared byte-for-byte with a real unknown path, debug on and off; fallback without CSRF.
 - [ ] Hidden routes: twin table test that also compares the session's previous URL (`back()` without `Referer`);
       marking and routing read one path table.
 - [ ] Toolbar/polling `fetch()` to JSON routes marked as prefetch, so `back()` never lands on JSON.
-- [ ] 404 never stands in for an authorisation check; `APP_DEBUG` off wherever strangers reach the app.
+- [ ] A wrong method and `OPTIONS` under a hidden prefix answer like an unknown path (global middleware, GET twins
+      for write-only routes); links that only need to match someone take the id as a number, not by model binding.
+- [ ] 404 never stands in for an authorization check; `APP_DEBUG` off wherever strangers reach the app.
 - [ ] No `feature::all()` (or other writes) on guest `GET`s.
-- [ ] No addresses, mail bodies or response bodies in collected logs.
+- [ ] No addresses, mail bodies or response bodies in collected logs; outgoing URLs with a key in the path use
+      `.redact_url()`.
 - [ ] Account-changing tools refuse the caller's own password/e-mail; policy before validation.
+- [ ] Powers a token narrows also apply in package hooks that receive only the account (viewer/policy traits): they
+      ask `current_token()`; probed with the narrowed token of a privileged account.
 - [ ] Routes that hide records: policy before the rules (authorize hook on the input type, or `request.validate()`
       after `authorize`), probed with invalid input against a missing id.
 - [ ] Names people pick from a list (roles, teams, tenants) compared by UTS #39 skeleton, under a lock.
+- [ ] Checks against stored state (may take, may grant, kept for self) read it under the row lock, on every path:
+      routes and the public API.
 - [ ] Response headers from `laravel-rust-security-headers`, measured live: HSTS (HTTPS only), nonce CSP without
       `'unsafe-inline'`, `Referrer-Policy`, `Permissions-Policy` (only features Chromium knows), COOP, CORP,
       `frame-ancestors`, `no-store`; `report-to` only over HTTPS.
@@ -587,4 +899,12 @@ Checked with **webauthn-rs 0.6.2** and laravel-rust-authentication 0.4.0.
 - [ ] Passkeys: `residentKey: "required"` for sign-in without an address; counter compared in the `UPDATE`, 0 never
       resets it; handle bound to the account; throttle per credential id and per place; signature checked before
       account-state logging; removal forgets remembered browsers; last-factor rule under a row lock.
+- [ ] Every free-text field carries the printable-text rule, also beside a format rule; tests send NUL and U+202E.
+- [ ] Length rules check the normalized value that is stored, not the typed one.
+- [ ] Image uploads: decoding bounded in parallel (semaphore, permit moved into the blocking task), throttled per
+      account, service has `MemoryMax=`.
+- [ ] Tenant and provisioning roles: the central database, `postgres` and `template1` closed to `PUBLIC`, and
+      checked by the code before a tenant is made; the provisioning URL guarded like a superuser's.
+- [ ] No secret inline in a statement whose text reaches an error; only `DatabaseError` words reported.
+- [ ] A clean-up that destroys decides on what it read after its lock, in the lock's transaction.
 - [ ] Code readable for people: domain names, short steps, framework forms, comments only for the why.

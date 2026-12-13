@@ -1,11 +1,11 @@
 ---
 name: laravel-rust-project-setup
-description: Setting up, upgrading and gating a Laravel for Rust app or package so it stays clean — which skills win, workspace lints, cargo-deny, pinning the CI Rust version and reproducing CI locally, cargo-deny-action's old toolchain, automated version bumps with GITHUB_TOKEN, cleanliness tools (cargo-shear, knip, oxlint, clippy rules, dead translation keys), removing starter examples, framework upgrades (lockfile plus scaffold diff), the shared cargo build-dir, fresh-clone gates, a package with its own proc-macro crate, and vetting third-party laravel-* crates. Use when creating a new app or package, upgrading laravel-rust, changing CI, adding a dependency, or when local gates are green but CI is red.
+description: Setting up, upgrading and gating a Laravel for Rust app or package so it stays clean — which skills win, workspace lints, cargo-deny, pinning the CI Rust version and reproducing CI locally, cargo-deny-action's old toolchain, automated version bumps with GITHUB_TOKEN, cleanliness tools (cargo-shear, knip, oxlint, clippy rules, dead translation keys), removing starter examples and the data they left behind, the starter's MIT license in a proprietary app, framework upgrades (lockfile plus scaffold diff), the shared cargo build-dir, fresh-clone gates, a package with its own proc-macro crate, and vetting third-party laravel-* crates. Use when creating a new app or package, upgrading laravel-rust, changing CI, changing the app's license, adding a dependency, or when local gates are green but CI is red.
 ---
 
 # Laravel Rust: project setup, upgrades and gates
 
-Checked against **laravel-rust 0.2.0** (CLI 0.3.0, Rust 1.100).
+Checked against **laravel-rust 0.3.0** (CLI 0.3.0, CI Rust 1.100.1, MSRV 1.99).
 
 ## 1. Skills and their order
 
@@ -21,7 +21,7 @@ Checked against **laravel-rust 0.2.0** (CLI 0.3.0, Rust 1.100).
 generic Tokio skills that recommend `anyhow` and `tokio::spawn` (loses the request context — use `laravel::task`).
 Commit `skills-lock.json`; read a skill before installing (it runs with full agent rights).
 
-Known errors in the framework skills (0.1.5, unchanged in 0.2.0): `u64` ids in examples (use `i64`, see
+Known errors in the framework skills (0.1.5, unchanged in 0.3.0): `u64` ids in examples (use `i64`, see
 `laravel-rust-backend` §1); the login example in `rate-limiting.md` with `check`/`hit` around bcrypt is bypassable in
 parallel (`laravel-rust-security` §1.2).
 
@@ -57,32 +57,36 @@ workspace = true
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 ```
-Packages: `[lints] workspace = true` and `#![warn(missing_docs, clippy::missing_errors_doc, clippy::must_use_candidate)]`
-in `lib.rs`. Don't enable `unreachable_pub`: package migrations must be `pub`.
+A package inside the app takes `[lints] workspace = true`; a published package has the one lint list of
+`laravel-rust-packages` §10 (crate table plus the `lib.rs` header), stricter than the app's. Don't enable
+`unreachable_pub`: package migrations must be `pub`.
 Fix a lint rather than silencing it; when silencing is right, `#[expect(clippy::…, reason = "…")]`, never `#[allow]`.
 `cargo clippy --fix` may rewrite such an attribute and drop its `reason` — read the diff after `--fix`. A field only
 tests read gets `#[cfg(test)]` (on the field and where it is set), not an `expect(dead_code)` that is unfulfilled in
 the test build.
 
 **Lint packages through the workspace:** a package depends on `laravel-rust` with `default-features = false,
-features = ["database"]`; without a driver `laravel-rust-database` doesn't compile (`non-exhaustive patterns:
-AnyTransaction`). `cargo clippy -p <pkg>` fails — not your bug; use `cargo clippy --workspace --all-targets`. Package
+features = ["database"]`; without a driver `laravel-rust-database` doesn't compile. `cargo clippy -p <pkg>` fails — not your bug; use `cargo clippy --workspace --all-targets`. Package
 tests run with `-p` if they list a driver under `[dev-dependencies]`.
 
-**A package with its own procedural macro** (laravel-rust-localization's `key!`, 05.12.2026): a proc macro must live
-in a crate of its own (`proc-macro = true` exports only macros). Make the repo a workspace (`[workspace] members =
-["macros"]`, root lints become `[workspace.lints.*]`), release both under **the same version**, pin the macro crate
-exactly from the main crate (`version = "=0.2.0", path = "macros", optional = true`) and re-export the macro behind a
-feature, so apps add one dependency (as `serde`/`serde_derive`). CI and `rust-like-ci` then need `--workspace` on
-clippy, test, doc and `cargo package --workspace` (packs both and verifies the main crate against the unpublished
-macro crate). A `jq '.packages[0]'` over `cargo metadata` picks the wrong package once there are two — select by name.
-A proc macro reading files tracks them with `const _: &[u8] = include_bytes!(…)` per file read; a **new** file isn't
-noticed (stable Rust can't watch a directory) — document that. Test failures with `compile_fail` doctests, no trybuild
-needed. Unit-test fixtures as committed folders, not `std::env::temp_dir()`.
+**A package with its own procedural macro** (laravel-rust-wayfinder's derives, checked with 0.3.5): a proc macro
+must live in a crate of its own (`proc-macro = true` exports only macros). Make the repository a workspace
+(`[workspace] members = ["macros"]`, root lints become `[workspace.lints.*]`). The macro crate has **versions of its
+own** (wayfinder 0.3.5 depends on `laravel-rust-wayfinder-macros` 0.2.2): it is released only when it changed, and the
+main crate pins exactly that one, `version = "=0.2.2", path = "macros"`, so the generated code and the runtime it
+calls can't drift apart. The main crate re-exports the macros without a feature (`pub use
+laravel_rust_wayfinder_macros::Page;`), so apps add one dependency, as with `serde`/`serde_derive`. Test the error
+messages with trybuild against committed `tests/ui/*.stderr` (cargo-shear `ignored-paths = ["tests/ui/*.rs"]`); a
+`compile_fail` doctest passes for any error. CI and `rust-like-ci` need `--workspace` on clippy, test, doc and
+`cargo package --workspace` (packs both and verifies the main crate against the unpublished macro crate). A `jq
+'.packages[0]'` over `cargo metadata` picks the wrong package once there are two — select by name. A proc macro
+reading files tracks them with `const _: &[u8] = include_bytes!(…)` per file read; a **new** file isn't noticed
+(stable Rust can't watch a directory) — document that. Unit-test fixtures as committed folders, not
+`std::env::temp_dir()`.
 
 ## 3. Dependencies: cargo-deny and justification
 
-Every new dependency: licence, maintenance (last release, maintainers), size, and why the framework doesn't cover it.
+Every new dependency: license, maintenance (last release, maintainers), size, and why the framework doesn't cover it.
 `cargo deny check` and `npm audit` stay green on every push.
 
 ```toml
@@ -106,7 +110,7 @@ allow-wildcard-paths = true
 unknown-registry = "deny"
 unknown-git = "deny"
 ```
-Keep the licence list exact; cargo-deny warns about allowed licences nobody uses.
+Keep the license list exact; cargo-deny warns about allowed licenses nobody uses.
 
 **cargo-deny-action brings Rust 1.85**: its image's cargo can't parse the `include` in the starter's
 `.cargo/config.toml` → "failed to parse key `include`". Set the toolchain:
@@ -126,7 +130,7 @@ other crates. Prefer our own thin layer over a faithful PHP port.
 the bump the lockfile holds two `laravel-rust` versions and the app fails with type mismatches between them
 (`expected Request, found Request`, a `ServiceProvider` that "isn't implemented"). Check before an upgrade:
 `grep -c 'name = "laravel-rust"$' Cargo.lock` must be 1, `cargo tree -i laravel-rust@<old>` names the culprits. A
-third-party crate whose author may never move is a liability; a small one is better kept as our own copy (licence
+third-party crate whose author may never move is a liability; a small one is better kept as our own copy (license
 and origin kept, unused parts left out) than waited for.
 
 ## 4. CI: same Rust as locally, every gate reproducible
@@ -176,7 +180,7 @@ and origin kept, unused parts left out) than waited for.
   JSON inside workspace packages.
 - **Dead translation keys:** a test that reads all sources and treats `${…}`, `format!("…{key}…")` and template
   concatenation as patterns (placeholder = one segment), literals naming one node as covering its subtree; the
-  validation group is read by the localisation crate itself — and texts the localisation crate bundles count as known.
+  validation group is read by the localization crate itself — and texts the localization crate bundles count as known.
   Write dynamic keys out in TS (`satisfies Record<Union, TranslationKey>`) so the test sees them. From
   laravel-rust-localization 0.2.0 an object of CLDR plural forms (`one`, `other`, `=0`, plus `@locale` in exports) is
   one key, and two languages legitimately give different forms of it.
@@ -188,8 +192,30 @@ and origin kept, unused parts left out) than waited for.
 
 - **Remove the starter's examples** with the first feature (`laravel-rust-backend` §2.3), and review the whole tree
   against the scaffold commit once.
+- **Removing a module from an app that already ran it: the drop migration cleans every place that names it**, not
+  only its table and switch. Symptom: after the drop, rights such as `notes.manage` still sit in role, user and
+  service-account permissions, `users.last_module` points at the module, API-token abilities and OAuth grant/code
+  scopes still hold its area, and the MCP areas switch still has its key. Rule:
+  - Delete the right by its **exact** name, set the last module to NULL, take the ability out of the jsonb arrays with
+    `col - 'name' WHERE jsonb_exists(col, 'name')`.
+  - Tables that only a build feature creates (MCP, OAuth) are touched only `if tx.schema().has_table(..)`.
+  - A switch stored as JSON text in `features.value`: restrict the rows in WHERE (`name = '…'`) and cast
+    (`(value::jsonb - 'name')::text`) only in SET, which Postgres evaluates only for the rows WHERE keeps. Other
+    features' values need not be JSON.
+  - Empty abilities or scopes after that are safe: a token reaches only what it names (or `*`), and an OAuth grant
+    with no scopes is refused.
+  - Keep the audit log's words for the module's kind and fields: the log is never rewritten, and without them old
+    entries show the raw English key in every language.
+  - Prove it on a database migrated with the old version, with look-alike data next to the leftovers (`notes.manager`,
+    `notes:read`, `*`, nested JSON keys) that must stay.
+- **The starter's license comes with its code.** The scaffold's `LICENSE.md` is MIT, "Copyright (c) Laravel Holdings
+  Inc.", and its pages, components and hooks stay in the app byte for byte (an app cut from it still held 161 such
+  files months later). Making the app proprietary may not drop that notice: MIT requires it with every copy of a
+  substantial part. Keep your own proprietary notice and add the starter's (copyright line plus full MIT text) as a
+  third-party section or `THIRD-PARTY-NOTICES.md`. Listing the `laravel-rust-*` crates as MIT doesn't cover code
+  copied into the repo. Check with `git diff --quiet <scaffold-commit> HEAD -- <file>` per file.
 - **An upgrade is lockfile + `docs/upgrade.md` + scaffold diff.** Since 0.2 the crate ships `docs/upgrade.md`
-  (breaking changes, then behavioural changes and optional cleanups) and the starter the skill
+  (breaking changes, then behavioral changes and optional cleanups) and the starter the skill
   `upgrading-laravel-rust` that walks it. The skill comes only with a fresh scaffold, never with the lockfile — copy
   it in and list it in `AGENTS.md`. The template changes more than the crate (0.1.5: web fallback
   `.without_middleware::<PreventRequestForgery>()` so a POST to an unknown URL is 404 not 419, corrected skills,
@@ -200,7 +226,7 @@ and origin kept, unused parts left out) than waited for.
   against the new version. Re-check every learning tagged with the old version and bump its version.
 - **0.1 → 0.2:** `laravel::db::migrations!` is declared at module level (`laravel::db::migrations!(fn migrations =
   "database/migrations");`) and called as `migrations()` — in the app, in every package and in package test
-  harnesses. The rest is behaviour: sticky replica reads on by default, a zero `Decimal` keeps its scale, and the
+  harnesses. The rest is behavior: sticky replica reads on by default, a zero `Decimal` keeps its scale, and the
   database queue's index is `jobs (queue, id)` (see `laravel-rust-performance` §5).
 - **Schema the framework builds itself differs by age.** When a new version's `queue::tables!` (or similar) creates
   the improved schema on a fresh database, a migration that alters the old schema fails there. Check first:
@@ -216,7 +242,7 @@ and origin kept, unused parts left out) than waited for.
 ## 7. Build directories and fresh clones
 
 - The starter's `.cargo/config.toml` sets `build.build-dir = "{cargo-cache-home}/build/laravel-rust"`: **all checkouts
-  share intermediate artefacts**, even with another `CARGO_TARGET_DIR`. A second worktree with a different state of a
+  share intermediate artifacts**, even with another `CARGO_TARGET_DIR`. A second worktree with a different state of a
   path package poisons the cache ("no `X` in the root"). For throwaway clones set both
   `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` (≈ 7 GB, delete afterwards); after an accident `cargo clean -p <pkg>`.
   To start warm, copy the existing target with `cp -a --reflink=auto` into your own directory.
@@ -245,6 +271,7 @@ and origin kept, unused parts left out) than waited for.
    macro crate also `doc --workspace` and `package --workspace`.
 6. `i64` ids; product rules (languages, toasts, layout, performance numbers) in `AGENTS.md`.
 7. Readability for people as a review point in `AGENTS.md`: code reads like Laravel (`laravel-rust-backend` §0).
+8. License decided; a proprietary app keeps the starter's MIT notice for the code it copied (§6).
 
 ## Checklist for a framework upgrade
 

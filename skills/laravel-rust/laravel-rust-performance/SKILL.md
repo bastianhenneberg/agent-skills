@@ -1,11 +1,11 @@
 ---
 name: laravel-rust-performance
-description: Measuring and keeping Laravel for Rust pages fast — query budgets per page, feature flag queries (and why feature::all writes defaults on guest requests), what a database cache store costs, per-request memoisation, N+1 that tracing hides, "repeated" statements that read different rows, transaction spans, the database queue's index, several bcrypt hashes in one request, reading query counts from traces or Postgres logs, and reporting numbers for every step. Use when adding or reviewing a page, shared props, middleware, a list, a cache or rate limit, a queue, recovery codes or other hashed secrets, or when asked for query counts, response times or bundle sizes.
+description: Measuring and keeping Laravel for Rust pages fast — query budgets per page, feature flag queries (and why feature::all writes defaults on guest requests), what a database cache store costs, per-request memoization, saving a set of rows by difference (and the unique-index trap of a filtered "before"), N+1 that tracing hides, "repeated" statements that read different rows, transaction spans, the database queue's index, several bcrypt hashes in one request, reading query counts from traces or Postgres logs, proving every query of a page has an index (and tying an index test to the app's real query), shared translations resent on every visit, guest pages that download the app frame, and reporting numbers for every step. Use when adding or reviewing a page, shared props, middleware, a list, a cache or rate limit, a pivot/sync save, a queue, recovery codes or other hashed secrets, a layout, or when asked for query counts, response times, indexes or bundle sizes.
 ---
 
 # Laravel Rust: performance from the start
 
-Checked against **laravel-rust 0.2.0**. The starter skills already say: eager load (`.with`), `with_count`, chunk,
+Checked against **laravel-rust 0.3.0**. The starter skills already say: eager load (`.with`), `with_count`, chunk,
 paginate with a fixed `order_by`, slow side effects into jobs. This skill adds how to **measure** and the traps we hit.
 
 ## 1. Every step reports numbers
@@ -20,11 +20,11 @@ from `npm run build`. Put the query count into a budget test so it can't grow un
 ### 2.1 Each `feature::active(flag)` is its own query — `feature::all()` batches, but writes
 
 **Symptom:** several identical-looking `select name, scope, value from features where name in ($1) and scope in ($2)`
-per page. Values are memoised per request, but per flag; same SQL text, different bound flags. `feature::load`
+per page. Values are memoized per request, but per flag; same SQL text, different bound flags. `feature::load`
 batches *scopes* of one flag; `laravel::feature::all().await?` reads **all** app-wide flags with one `get_many` and
 fills the memo — three checks: 3 queries → 1.
 
-**But `all()` settles every registered app-wide flag** (laravel-rust-feature 0.1.5 and 0.2.0, `check::settle`): each
+**But `all()` settles every registered app-wide flag** (laravel-rust-feature 0.1.5 to 0.3.0, `check::settle`): each
 flag without a stored value gets its default resolved **and written** to the `features` table — also flags of
 packages the page never asks about. Called in `HandleInertiaRequests::share`, a guest's `GET` writes rows, and every
 new package flag is decided on the first anonymous request instead of by whoever switches it.
@@ -32,7 +32,7 @@ new package flag is decided on the first anonymous request instead of by whoever
 **Rule:** don't call `feature::all()` in shared props or middleware that guests reach. Use it only where the request
 is authenticated and the flags are known to be stored (e.g. a super-admin page listing all switches), or store the
 defaults deliberately (migration/seeder/console) first. Otherwise accept one query per flag the page really checks,
-or memoise the few flags the layout needs with `#[laravel::once]`.
+or memoize the few flags the layout needs with `#[laravel::once]`.
 
 A working pattern for web pages: a first web middleware that takes `Auth<User>` and calls `feature::all()` only when
 `auth.user().await?` is `Some` — guests keep reading flag by flag.
@@ -59,18 +59,56 @@ Values used by both the handler and shared props (settings, counts, the current 
 The first query opens the connection. A request that never queries (e.g. `/up`) never proves the DB works — and
 never pays for it.
 
+### 2.5 Saving a set of rows: write the difference — against what the table holds
+
+**Symptom:** saving a pivot set (a role's permissions, a user's tags) costs a query per row and grows with the set:
+delete everything, then one `insert` per row (on MySQL two). Unchanged, a role with five permissions cost 19 queries
+where one with none cost 14.
+
+**Rule:** one `delete … where owner = $1 and value not in (…stays…)`, then one multi-row insert of only what is new
+(`Model::insert(rows.map(|v| row!(Model { owner, value: v })))`, skipped when empty), and forget caches only when the
+set really changed. The count then no longer depends on the size of the set; prove it with a `db::listen` test that
+saves 0 and 5 rows unchanged and asserts equal counts and no `insert`.
+
+**Trap — "before" must be the rows the table holds, not a filtered view of them.** Symptom: `duplicate key value
+violates unique constraint …` (MySQL `Duplicate entry`) on a save that worked before the rewrite. Cause: "new" was
+computed as `after − before`, with `before` read through a filter (only rows the app still declares, or only active
+ones). A row that is stored but filtered out counts as new, survives the delete because it is in `after`, and is
+inserted a second time. Fix: keep only `after ∩ before` in the delete's "stays" list (plus rows kept on purpose), so
+anything counted as new is deleted first, then written once — or read `before` unfiltered. Test every combination:
+{filtered-out, visible} × {stored and given again, stored and left out, only given}.
+
+Without a lock on the owner's row, a concurrent insert of the same value now hits the unique index (an error) where
+delete-all-and-rewrite silently won; lock the owner first if two writers are possible.
+
 ## 3. Measuring without touching shared infrastructure
 
 - **In tests:** `db::listen` counter in its own test binary (`laravel-rust-testing` §3). `QueryInfo` has `sql`,
-  `elapsed`, `location`, `bindings` (values `None` by default).
+  `elapsed`, `location`, `bindings` (values `None` by default). Count with 1 and with 50+ rows per list: an N+1 shows as
+  a count that grows with the rows. Prove the counter by planting one (`Model::find_or_fail` inside the list loop) and
+  watching the count jump.
 - **Traces:** a trace collector that stores per-request summaries (queries, duration, status) and spans with
   `db.query.text` lets you read counts after clicking a page; keep summaries computed at write time — recomputing from
   a truncated trace under-counts.
-- **Postgres log:** sqlx uses prepared statements, so the log shows `LOG:  execute sqlx_s_N: …`, not `statement:`.
+- **Postgres log:** the driver prepares statements, so the log shows `LOG:  execute s<N>: …` (`<unnamed>` with
+  `statement_cache_capacity=0`), not `statement:` (laravel-rust 0.3.0; 0.2 showed `sqlx_s_N`).
   Grep `-E "LOG:  (execute|statement)"`, and only on a database you own (`ALTER DATABASE … SET log_statement='all'`,
   reset afterwards).
 - **Index decisions:** `EXPLAIN (ANALYZE, BUFFERS)` the framework's real query on a throwaway database
   (`CREATE DATABASE <name>`, drop it afterwards) with a realistic shape of data, before and after.
+- **Does every query of every page have an index? Prove it in one run.** With few test rows Postgres seq-scans even
+  where an index exists, so a plain `EXPLAIN` proves nothing. Start a throwaway Postgres with
+  `-c enable_seqscan=off -c shared_preload_libraries=auto_explain -c auto_explain.log_min_duration=0`, run the query
+  budget tests (or a probe visiting all pages) against it, then grep the log for `Seq Scan` and `Sort`: what still
+  seq-scans or sorts has no matching index (e.g. `ORDER BY name, id` on an index of `name` alone, or on `lower(name)`).
+  **Don't take timings from that run:** the artificial costs push plans over `jit_above_cost`, Postgres JIT-compiles
+  (`JIT: Functions 43` in the plan) and a 10 ms page takes 700 ms. Measure times in a separate run with defaults.
+- **A test that keeps one index in use** can run `SET LOCAL enable_seqscan = off` and `EXPLAIN` inside
+  `db::transaction` and assert the index name and no `Sort` in the plan. **A plan of hand-written SQL doesn't follow
+  the app:** when the list's `order_by` changes, the index goes unused and the test stays green. Tie it to the real
+  query: in the same test, request the page with a `db::listen` recorder and assert that the list's `select … limit`
+  carries the `order by` the plan was read for (e.g. `order by "users"."name" asc, "users"."id" asc`). Prove it by
+  changing the order in the action and watching the test fail.
 - **Where a slow Inertia form spends its time:** in the browser, `performance.getEntriesByType('resource')` gives the
   XHR's total `duration`. With a redirect back, that is the handler plus the following `GET`; time the `GET` alone by
   loading the page, and the rest is the handler.
@@ -128,14 +166,53 @@ Only the props a page needs; deferred props for expensive data (render a skeleto
 their own lazy chunk; prefetch only where a hover-load is harmless (`laravel-rust-inertia` §2.3). Report the page
 chunk size and gzip size.
 
+**Shared translations are resent on every Inertia visit.** Symptom: a client-side page change returns tens of kB
+although the page's own props are small; most of the JSON is `translations`. Cause: translation groups shared as an
+ordinary shared prop (e.g. through the localization package's Inertia helper in `share`) are part of every response,
+partial reloads and navigations included. In one app they were 23 of 26 kB (89 %) of a list page's visit. Rule: share
+texts that only change with the locale as an Inertia v3 once prop (`Prop::once()`, with a key per locale via
+`once_as`), so the client keeps them across visits; check with a second `X-Inertia` request that `translations` is
+absent and listed under `onceProps`. Share only the groups every page needs; page-specific groups belong to the page.
+
+**Guest pages download the app frame.** Symptom: the sign-in page's JavaScript is as big as a page inside the app;
+`public/build/manifest.json` shows the app layout (sidebar, navigation, their icons) among the static imports of the
+entry. Cause: `app.tsx` imports the app layout statically to hand it to `createInertiaApp`'s `layout` option, so every
+page pays for it, sign-in, password reset and error pages included. Rule: choose the frame per page name and load it
+**with** the page in `resolve`, then hand it over from a map:
+
+```tsx
+const layouts = new Map<string, LayoutComponent | undefined>();
+
+createInertiaApp({
+    resolve: async (name) => {
+        const [page, layout] = await Promise.all([loadPage(name), layoutsOf(name)]);  // layoutsOf: `await import('@/layouts/app-layout')` only for app frames
+        layouts.set(name, layout);
+        return page;
+    },
+    layout: (name) => layouts.get(name),
+});
+```
+
+Inertia v3 (React) calls `layout` only when it renders, after `resolve` has settled, so there is no flash of an empty
+frame. In one app this took the sign-in page from 193 to 159 kB gzip and the entry from 178 to 126 kB. Measure gzip
+of the static-import closure from the manifest (entry plus `pages/<Name>.tsx`), against the commit right before, so a
+tool upgrade isn't counted. Guard it with a test that fails on a static `import … '@/layouts/app-layout'` in the
+entry **and** in the module that picks frames: a `vi.mock` counter only notices the latter.
+
 ## Review checklist
 
 - [ ] Query count, response time, bundle size reported for every changed page.
 - [ ] Budget test per page; no N+1 (`.with`, `with_count`, `#[laravel::once]`); no `feature::all()` on guest requests
       — including middleware of token-checked endpoints, which runs before the token check.
+- [ ] A set of rows saved by difference (one delete, one multi-row insert); "new" computed against the rows the table
+      holds, every stored/given combination tested.
 - [ ] A "repeated statement" warning traced to its call sites and rows before anything is merged.
-- [ ] Index in the migration for every new filter/sort; `EXPLAIN` for scans.
+- [ ] Index in the migration for every new filter/sort; `EXPLAIN` for scans; index proof run with
+      `enable_seqscan=off` + `auto_explain`, timings taken elsewhere; an index test also checks the app's real
+      `order by`.
 - [ ] Database-cache costs of rate limits counted.
 - [ ] Slow side effects in jobs, bounded in total; database queue indexed on `(queue, id)`.
 - [ ] No `hash::make` awaited in a loop; a set of hashed secrets hashed with `task::map` and stored in one insert.
+- [ ] Shared props that only change with the locale or rarely (translations) are once props, not resent per visit.
+- [ ] Guest pages don't import the app frame; frames load with their page in `resolve`.
 - [ ] Code readable for people: domain names, short steps, framework forms, comments only for the why.

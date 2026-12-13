@@ -5,12 +5,14 @@ description: The one pattern every Laravel for Rust package of ours follows — 
 
 # Laravel Rust Packages: one pattern for all
 
-Checked against **laravel-rust 0.2.0**.
+Checked against **laravel-rust 0.3.0** and the packages as published on 2026-12-14 (support 0.1.2, permissions 0.7.2,
+wayfinder 0.3.5, localization 0.5.3, security-headers 0.3.0, devtools 0.6.2, api-tokens 0.6.2, authentication 0.15.0,
+mcp-access 0.9.1, oauth 0.6.1, audit 0.9.2, monitor 0.9.0).
 Whoever knows one of our packages knows all of them: one line, no mixed ways. A deviation needs a reason and the
 maintainer's yes, and is written down here.
 
 Framework APIs: read `<docs>/packages.md`, `feature-flags.md`, `requests.md`, `console.md` (path via
-`.agents/skills/writing-laravel-rust-apps/scripts/docs-path.sh`). Do not guess an API; the sketches below are checked
+`.agents/skills/writing-laravel-rust-apps/scripts/docs-path.mjs`). Do not guess an API; the sketches below are checked
 against those docs. Models: Laravel Fortify + starter kits, Horizon/Pulse, Filament (`filament:assets`), Wayfinder,
 spatie/laravel-permission, Django allauth, Better-Auth, shadcn/ui registry blocks.
 
@@ -38,25 +40,29 @@ Where Laravel names things with strings and hides things at runtime (`$hidden`, 
 
 1. **Errors have a name: `MESSAGES`.** Every error a package reports as text (a validation message, a refusal) is a
    documented `pub const` *and* appears in one exported list, name → English text, the names prefixed with the
-   package (`mcp_access_area_closed`):
+   package (`mcp_access_area_closed`). `laravel_rust_support::messages!` declares both from one list, and refuses
+   two messages with the same text:
    ```rust
-   /// The messages of the package's own errors, each with a name to translate it under, such as
-   /// `validation.mcp_access_area_closed`.
-   pub const MESSAGES: &[(&str, &str)] = &[
-       ("mcp_access_areas_required", AREAS_REQUIRED),
-       ("mcp_access_area_closed", AREA_CLOSED),
-   ];
+   laravel_rust_support::messages! {
+       prefix = "mcp_access_";
+
+       /// The error under `areas` when a new token would reach none.
+       AREAS_REQUIRED = "Choose at least one area.";
+       /// The error under `areas` when a new token would reach an area its holder may not reach.
+       AREA_CLOSED = "You have no access to this area.";
+   }
+   // MESSAGES == [("mcp_access_areas_required", …), ("mcp_access_area_closed", …)]
    ```
    The app hands this list to its translator (`add_validation_template(name, english)`,
    `ValidationTranslator::with_templates(.., app_list.chain(pkg::MESSAGES.iter().copied()))`) and translates under
    `validation.<name>`. It never keeps a copy of the English text. **Why:** the framework's validation errors carry
-   only their English text (laravel-rust 0.2.0), so an app that copies the text loses its German translation silently
+   only their English text (laravel-rust 0.2.0 and 0.3.0), so an app that copies the text loses its German translation silently
    the day a patch changes the wording. With the list from the package, the name stays and the text travels with it.
    A new message joins the list (Added, a patch); renaming one is breaking. The app tests that every name of the list
    has a text in each of its languages.
-   The package tests that every `pub const …: &str` of `src/` is in the list. A scan of single lines misses a long
-   text that rustfmt moved below its name (`pub const X: &str =\n    "…";`, at `max_width = 120`); scan the whole file
-   from `pub const ` to `";` and counter-proof it: a short and a wrapped constant without an entry must turn it red.
+   A package that still writes `MESSAGES` by hand tests that every `pub const …: &str` of `src/` is in the list,
+   scanning the whole file from `pub const ` to `";` (rustfmt moves a long text below its name), with a
+   counter-proof; with `messages!` the list can't miss one.
 2. **Secrets are types with a redacted `Debug`.** A plain token, a key, a stored hash: a newtype whose `Debug` prints
    `Name([redacted])`, without `Serialize` or `Display`, read through a method that says so (`expose()`), as the
    framework's `PasswordHash` and `RememberToken` do. Every public struct that holds a secret, or a request's
@@ -77,6 +83,10 @@ Where Laravel names things with strings and hides things at runtime (`$hidden`, 
    part of its type, so a fifth entry would break every app that names the type. A fixed-size array is right only for
    the variants of an exhaustive enum (`Expiry::ALL: [Expiry; 4]`), where a new variant breaks anyway; an enum marked
    `#[non_exhaustive]` lists its variants as a slice.
+5. **What only the package builds is `#[non_exhaustive]`:** public enums, events, settings and structs an app reads
+   but never builds, struct variants included, so a new variant or field is a patch. An app builds such a struct
+   through `new` or a builder. The one exception is a type that is closed for good (a sort `Direction` with its two
+   directions); its doc comment says so, and a review asks for that sentence.
 
 ## 1. Core without UI, UI optional — and both come with the crate
 
@@ -94,14 +104,14 @@ that must match exactly, no SSR), always-UI, copying pages into the app by hand.
 ```toml
 # right — UI behind a feature; inertia only when ui is on (packages.md: keep default features off)
 [dependencies]
-laravel-rust = { version = "0.2", default-features = false, features = ["database"] }
+laravel-rust = { version = "0.3", default-features = false, features = ["database"] }
 [features]
 ui = ["laravel-rust/inertia"]
 ```
 Wrong: `inertia` among the core's always-on framework features; pages that exist only in the app.
 
 The framework feature the package switches on itself is exactly one: `database` (the app picks the driver). A
-library without own data that integrates with optional framework parts (e.g. localisation with `inertia` and
+library without own data that integrates with optional framework parts (e.g. localization with `inertia` and
 `minijinja`) offers them as optional Cargo features that only forward to `laravel-rust/<feature>`; default on is
 fine.
 
@@ -157,10 +167,17 @@ The package's test harness declares its own test migrations the same way.
   files stay, then `assert_ui_current`, and that a changed file makes it fail with the command in the message
   (`catch_unwind`). Another leaves components out and checks the failure names them and the `npx shadcn@latest add`
   line, and that nothing was written. A unit test pins the component names the files import.
+- **One `useTranslation` hook in every package** (`i18n.ts`): the language is `locale?.split(/[-_]/)[0] || 'en'`
+  (Laravel's `pt_BR` and BCP 47's `pt-BR` alike), each placeholder is replaced by its whole name
+  (`/:(\w+)/g`, so `:count` never touches `:counter`), and every lookup with an outside value checks own keys:
+  `(Object.hasOwn(messages, language) ? messages[language] : en)[key]`, `Object.hasOwn(replace, name)`. With
+  `messages[language] ?? en`, a locale named `constructor`, `__proto__` or `toString` finds the inherited property,
+  `??` doesn't apply, and the page throws a `TypeError` instead of showing English. Test those three locales; copy the
+  hook from the newest package instead of writing it again.
 
 ### Shared pieces: `laravel-rust-support`
 
-A package takes these from the crate instead of keeping its own copy (checked with laravel-rust-support 0.1.0):
+A package takes these from the crate instead of keeping its own copy (checked with laravel-rust-support 0.1.2):
 
 | Need | Take | Not |
 |---|---|---|
@@ -168,6 +185,10 @@ A package takes these from the crate instead of keeping its own copy (checked wi
 | Is this field, header or parameter a secret? (logs, records) | `is_secret_name`, or `SecretNames::default().also(..).except(..)` when the app may add or take out names; `REMOVED` (`[removed]`) as the stored value | an own list: lists drift apart, and a name one package hides leaks through another |
 | Whom a rate limit counts | `ClientKey::from(request.ip())` in the key: IPv6 by its /64 (RFC 4291, RFC 6177) | `request.ip()` raw: an IPv6 client changes address inside its /64 and gets new attempts |
 | Storing a random secret (token, code, link) | `sha256_hex`, compared with `same_hash` (constant time) | `sha2` + `hex` + `subtle` by hand; never for passwords, they need the framework's slow hash |
+| Making a random secret | `random_token(len)`, which returns `NoRandomness` | `laravel::str::random`, which panics when the system has no randomness |
+| Handing a secret to its client once | `PlainSecret` (only `expose` shows it; `Debug` prints `[removed]`) | an own plain-text type per package |
+| The package's error texts | `messages!` (§0, rule 1) | a hand-written `MESSAGES` |
+| A page for the app's menu | `MenuItem::new(label, href, flag)` (§4) | an own `MenuItem` struct |
 
 A name newly counted as a secret can change what a package records; say so in the changelog under Upgrading, with
 the names and the way out (`SecretNames::except`, renaming the field).
@@ -181,7 +202,7 @@ the names and the way out (`SecretNames::except`, renaming the field).
 3. **Console commands** so the package works with no pages at all (like `passport:client`), registered by
    `app.discover(env!("CARGO_CRATE_NAME"))`. They act as the operator; where the core needs a holder they pass none.
 
-**Why:** a package must be usable without any UI; Weg-2 apps build their own pages against these.
+**Why:** a package must be usable without any UI; apps without Inertia build their own pages against these.
 
 ```rust
 // right — one handler, page or JSON
@@ -201,15 +222,25 @@ pub async fn delete_role(name: String, console: &mut Console) -> laravel::Result
 `Request` (or a body extractor) must be the handler's last argument. Wrong: logic only inside a handler; a command
 or JSON route that re-implements what the handler does.
 
+When a route and a Rust function do the same change, they take the same steps in the same order: transaction, lock the
+row (`lock_for_update`), read what the checks need, check, write. A function for application code that reads before
+it locks checks a stale state: someone else's change in between slips past the check (found in laravel-rust-permissions
+0.7.0: `update_as` let a permission be taken away by someone who doesn't hold it, while the route was right). What an
+event reports about the record, such as its name, is read with the lock too, not taken from the copy the caller loaded.
+Test it by recording the statements (`db::listen`): the first read comes after `begin` and after the row lock, with no
+`commit` before the write. Recognize the lock by the start of its statement and require `for update` only off SQLite,
+which doesn't write it.
+
 A command that needs the app's user type (e.g. issuing a token to user 7) gets it through a fn pointer the provider
 registers, `app.instance(IssueToUser(issue_to_user::<U>))`, so commands stay non-generic (same trick as §9).
 
 ## 3. Exactly one switch: a framework feature flag
 
 Each package has one application-wide flag, `#[flag(name = "<package>")]`, stored in the `features` table, switched only
-with `feature::activate` / `feature::deactivate`. Our super-admin page calls these; a foreign app calls the same.
+with `feature::activate` / `feature::deactivate`. An app's admin page, its console and any other app call the same.
 
-**Why:** one way to switch every package — not database here, `.env` there and "always on" elsewhere. Already this way: `module.manager`, `module.crm`, `mcp-access`, `permissions`, `authentication`, `theme`.
+**Why:** one way to switch every package — not database here, `.env` there and "always on" elsewhere. Already this
+way: `permissions`, `mcp-access`, `authentication`, `api_tokens`, `oauth`, `audit`, `monitor`.
 
 The flag guards the package's **routes**, not its checks: with `permissions` off, the role pages answer 404 and every
 permission check keeps working. A package the app has just installed works at once, so the flag defaults to on
@@ -231,7 +262,7 @@ only or off) are a flag of their own that carries a value, `#[flag(name = "<pack
 (`mcp-access_areas`), read with `feature::value` and stored with `feature::activate_with`, never folded into the
 switch's value. The flag names are public API (§10): renaming one before the first release is free, after it an app
 needs a migration that carries the stored rows over (what was switched off stays off, a stored default under the new
-name gives way), with a test. Switching off and on again leaves them as they were, and the super-admin page, the
+name gives way), with a test. Switching off and on again leaves them as they were, and the app's admin page, the
 package's settings page and its console commands (`mcp-access:enable`/`mcp-access:disable`) all switch the same flag.
 Pages that look after what the package holds (revoking tokens) and its settings page are not behind the switch, so
 revoking still works and the package can be switched on again. A request that hasn't shown who it is yet reads the
@@ -249,7 +280,7 @@ entry by entry: an entry that doesn't parse closes its part, a value of the wron
 To tell "never stored" (open everything) from "stored once, unreadable now" (close everything) — a row that isn't
 JSON at all, or was deleted — the flag function needs a second flag as a note, `<package>_<what>_stored`. The store
 calls the flag function for a value it doesn't have *and* for one it can't decode, and it can't tell the function
-which; the store's raw values are private (laravel-rust-feature 0.2.0). Three rules, all learned from a 500 in
+which; the store's raw values are private (laravel-rust-feature 0.2.0 and 0.3.0). Three rules, all learned from a 500 in
 production-like tests:
 
 - **Set the note only after the value is stored**, never inside the flag function: the store stores what the function
@@ -299,7 +330,7 @@ production-like tests:
   3. **The table** is the app's: the app hands its `DataTable` to the pages through `<<Pkg>Ui DataTable={…}>`, a
      context in `resources/js/vendor/<package>/ui.tsx` with the column and props types the pages use. Nothing else
      is handed in. (Earlier decision, unchanged: no datatable repository of our own.)
-  Colours, radii, fonts come only from the app's shadcn theme variables. Common libraries (`react`,
+  Colors, radii, fonts come only from the app's shadcn theme variables. Common libraries (`react`,
   `@inertiajs/react`, and what the app's shadcn components bring) resolve from the app's `node_modules`.
 
 **Why:** shadcn/ui is copied into every app by design, always at `@/components/ui`, with a fixed API — importing it
@@ -308,18 +339,17 @@ about 1,100 lines per package (the table alone about 570) and a second look next
 component by hand is the same dependency on the app, only less visible. The package does not know the app's menu.
 
 ```rust
-// shape of a menu item
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct MenuItem { pub label: &'static str, pub href: String, pub flag: &'static str }
-pub fn menu() -> laravel::Result<Vec<MenuItem>> { /* route!(…)? per page */ }
-
-// the flag's name comes from the flag, never typed a second time
 use laravel::feature::Feature;
-MenuItem { label: "permissions.menu.roles", href: route!(roles::index)?, flag: <administration as Feature>::NAME }
+pub use laravel_rust_support::MenuItem;   // label, href, flag; #[non_exhaustive], built with `new`
+
+pub fn menu() -> laravel::Result<Vec<MenuItem>> {
+    // the flag's name comes from the flag, never typed a second time
+    Ok(vec![MenuItem::new("permissions.menu.roles", route!(roles::index)?, <administration as Feature>::NAME)])
+}
 ```
 `#[flag]` makes the function a unit struct that implements `laravel::feature::Feature`, whose `NAME` is the stored
-name. Writing `flag: "permissions"` by hand repeats it, and a renamed flag leaves the menu pointing at a name nobody
-switches (checked against laravel-rust 0.2.0).
+name. Writing `"permissions"` by hand repeats it, and a renamed flag leaves the menu pointing at a name nobody
+switches (checked against laravel-rust 0.3.0).
 ```tsx
 // right
 import { Button } from '@/components/ui/button';                              // the app's shadcn component
@@ -342,7 +372,7 @@ const { Button, FormSection } = useComponents();          // base components han
 5. What only the app can know, e.g. its MCP tools, the permission guarding the routes — **the app does this**
 6. Hang the menu items in, switch the flag on
 
-Every package README uses exactly these six headings, plus a "Without Inertia" section (Weg 2). With a UI, step 1
+Every package README uses exactly these six headings, plus a "Without Inertia" section (§7). With a UI, step 1
 says in one sentence that `laravel <pkg>:ui` writes the pages into `resources/js`, lists the shadcn/ui components the
 pages use with their `npx shadcn@latest add …` line, and an "Updating" section says in one sentence to run
 `laravel <pkg>:ui` after `cargo update`, which `assert_ui_current` enforces. The "Pages" section shows
@@ -355,18 +385,19 @@ pages use with their `npx shadcn@latest add …` line, and an "Updating" section
 3. Page props, component names (`vendor/<package>/…`), translation keys and the shadcn components the pages import
    are public API (semver).
 
-## 7. Weg 1 / Weg 2
+## 7. With or without the shipped UI
 
-- **Our apps: always Weg 1** — the shipped UI, everywhere the same.
-- **Foreign apps without Inertia: Weg 2** — core only, own pages against JSON/Rust functions; README shows an example
-  with plain HTML views. `laravel new --rust` already brings Inertia + React, so most apps fit Weg 1.
+- **Apps on Inertia + React use the shipped UI** — the same pages everywhere. `laravel new --rust` brings Inertia +
+  React, so this is most apps.
+- **Apps without Inertia use the core only** and build their own pages against the JSON routes and Rust functions;
+  the README's "Without Inertia" section shows an example with plain HTML views.
 
 ## 8. The package asks the app who may do something
 
 A package knows no roles, admins or login structure of the app. It asks the app through a trait or gate the app
 implements (`User` trait, `DevtoolsGate`, policies); the answer comes from the app's own rights.
 
-**Why:** the DevTools must not depend on our super-admin structure — the login structure always
+**Why:** the DevTools must not depend on one app's admin structure — the login structure always
 comes from the app. Same reason as step 4 of the install: an app's rights are the app's.
 
 ```rust
@@ -384,8 +415,8 @@ Wrong: `if user.role == "super_admin"` inside a package; a package migration tha
 ## 9. Building and releasing a package
 
 Learnings from laravel-rust-permissions, laravel-rust-mcp-access (first built as laravel-rust-mcp),
-laravel-rust-devtools, laravel-rust-localization, laravel-rust-wayfinder and laravel-rust-api-tokens
-(laravel-rust 0.1.4 to 0.2.0):
+laravel-rust-devtools, laravel-rust-localization, laravel-rust-wayfinder, laravel-rust-api-tokens and the packages
+after them (laravel-rust 0.1.4 to 0.3.0):
 
 - **Private types stay private:** `Inject<T>` in a `pub` handler pulls `T` into the public API ("type is more private
   than the item"). Resolve inside the handler with `laravel::resolve::<T>().await?` and have the provider always
@@ -427,9 +458,11 @@ laravel-rust-devtools, laravel-rust-localization, laravel-rust-wayfinder and lar
 - **Trait hooks returning `impl Future`** answered without awaiting anything trip pedantic's
   `unused_async_trait_impl` in the implementing crate: `fn hook(&self) -> impl Future<Output = …> + Send {
   std::future::ready(Ok(..)) }`. The package's defaults do the same.
-- **Missing framework helpers (0.2.0):** `laravel::str::try_random` is not re-exported (`str::random` panics only
-  when the OS random source fails); there is no `laravel::fail` — an error for a boot check is
-  `laravel::abort_with(500, …)`.
+- **Missing framework helpers (0.2.0 and 0.3.0):** `laravel::str` doesn't re-export `try_random` (`str::random`
+  panics when the system has no randomness): use `laravel_rust_support::random_token`.
+- **A boot check fails with `laravel::Error::msg(..)`**, never `laravel::abort_with(500, text)`: the text then reaches
+  only the log and the console. With `abort_with`, a router that boots at its first request (a test app, a serverless
+  start) answered the client with the text as its `500` message even without debug mode (laravel-rust 0.3.0).
 - **CI's clippy is newer than a local one:** `map(..).unwrap_or_default()` must be `map_or_default(..)` there, in
   tests too; run `scripts/rust-like-ci.sh` before the first push.
 - **Headers a test request can't send:** the framework's test request holds each header once (`.header` replaces)
@@ -450,7 +483,7 @@ laravel-rust-devtools, laravel-rust-localization, laravel-rust-wayfinder and lar
 - **What `route!` and `SpoofMethods` do that a copy easily misses:** `route!` fails on a positional parameter no
   placeholder takes and counts an empty one as missing; `SpoofMethods` reads `_method` from the query string too, only
   on a `POST` and only into `PUT`, `PATCH` or `DELETE`. Of several `_method` in the query the **last** wins
-  (`query_param` uses `rfind`; checked with laravel-rust-http 0.2.0). Only the exact key counts, also written
+  (`query_param` uses `rfind`; checked with laravel-rust-http 0.2.0 and 0.3.0). Only the exact key counts, also written
   `%5Fmethod`, with its value in any letter case; `_method[]`, `_Method` or a padded value change nothing. Code that
   builds URLs drops `_method` from every query, including one merged from the current page's URL, and only a form
   helper adds it, so a crafted link can't turn a `POST` into a `DELETE`.
@@ -505,9 +538,32 @@ laravel-rust-devtools, laravel-rust-localization, laravel-rust-wayfinder and lar
   --current-rustdoc new.json --release-type patch`. Run it for no features, the default features and all features;
   for "all", the baseline gets the features it has (`ui`), not the new one. Check that the new JSON holds the new
   trait impl (`grep -c '"TS"'`), or the comparison proved nothing.
+  Give that `RUSTC_BOOTSTRAP=1` run a build directory of its own (`CARGO_BUILD_BUILD_DIR` too, not only
+  `--target-dir`): build scripts that probe for nightly cache it, and the next stable build in the shared directory fails
+  with "`#![feature]` may not be used on the stable release channel" (seen in `io-extras`, laravel-rust 0.3.0).
+  Simplest for two local trees, checked against laravel-rust 0.3.0: a `git worktree` of each side, both given a
+  feature `pg = ["laravel-rust/database-postgres"]` in `[features]`, then from the new one
+  `cargo semver-checks --baseline-root <old> --features pg,<the package's own features>`.
+- **A minor step in 0.x checks nothing:** from 0.4.x to 0.5.0 semver-checks takes the release as a major one and
+  skips every lint ("0 checks: 0 pass, 279 skip", then "no semver update required"). Run it again with
+  `--release-type patch` to see what the public API really changed; when that is clean, the CHANGELOG's Semver
+  section names where the minor comes from (a migration, a dependency whose types are in the API).
+- **A type moved into another crate and re-exported** (`pub use laravel_rust_support::MenuItem;`) shows up as
+  `struct_missing` even though `<crate>::MenuItem` still imports: semver-checks doesn't follow a re-export of a foreign
+  crate's type. Check the path by hand (`grep 'pub use' src/lib.rs`), and judge the real change yourself (here
+  `#[non_exhaustive]` and a constructor): that is the break the Upgrading notes name. Checked with semver-checks 0.52.
 - **Measure the public API** without nightly: `RUSTC_BOOTSTRAP=1 RUSTDOCFLAGS="-Z unstable-options --output-format json"
   cargo doc --no-deps`, then read the pub items from the JSON. When types go from `pub` to `pub(crate)`, delete
-  `#[cfg(test)]` getters only their own tests call, and move the behaviour docs that leave docs.rs.
+  `#[cfg(test)]` getters only their own tests call, and move the behavior docs that leave docs.rs.
+- **A proc-macro crate's patch:** semver-checks sees only the macros' names, not what they generate. Compare the
+  output itself without nightly or `cargo-expand`: `RUSTC_BOOTSTRAP=1 cargo rustc --test <file> -- -Zunpretty=expanded`
+  on the old tag and on the release commit (own `CARGO_TARGET_DIR`), then `diff`. `#[derive(TS)]` of ts-rs emits its
+  `visit` calls in varying order: compare those lines sorted. Unchanged `tests/ui/*.stderr` with green trybuild show
+  the error texts stayed. For a generator, also run it on a real app with old and new (`[patch.crates-io]`,
+  `cargo update -p`): its `--check` must stay green (checked with laravel-rust 0.3.0).
+- **A `#[deprecated]` alias is tested on its own:** compare each old name with its new one separately
+  (`format!("{:?}", new().old())` vs `new().new_name()`). A test of a chain of old names hides an alias turned into a
+  no-op when a later call in the chain does the same work.
 - **Install like a stranger** before a release: `~/.laravel/bin/laravel new --rust <probe>` (the Composer installer
   has no `--rust`), own throwaway Postgres, follow the README word by word. The fresh scaffold has no `with_providers`
   call yet — the README says it goes into the `Application::configure()` chain. Serve the probe for real (its binary in a
@@ -518,7 +574,7 @@ laravel-rust-devtools, laravel-rust-localization, laravel-rust-wayfinder and lar
 - **"Nothing compiled into release":** build the probe app with `--release` and compare `grep -c -a -F '<text>'` on
   release vs debug binaries (visible texts, header and cookie names). Symbol names like `laravel_rust_<pkg>` are not
   package bytes; take probe strings from the middle of embedded files, not shared Tailwind boilerplate.
-- **Bundled frontend in the crate** (devtools only, §10 deviations) needs a licence file of the bundled npm packages
+- **Bundled frontend in the crate** (devtools only, §10 deviations) needs a license file of the bundled npm packages
   (Vite 8/Rolldown drops `@license` comments) in `include`, and CI checks the checked-in `dist/` against a fresh build.
 - **Package + app together:** when the app needs a new package version, build both at once (app against the package
   via `path`/`[patch.crates-io]`), review once, publish after green, then switch path → version. A patch with a new
@@ -535,21 +591,30 @@ laravel-rust-devtools, laravel-rust-localization, laravel-rust-wayfinder and lar
   unchanged; everywhere B = C, including the half-applied state an old migration that failed on MySQL/MariaDB left
   behind (they commit DDL at once). The framework keeps no checksums of migrations, so editing one that already ran
   re-runs nothing; give it a new file unless it never got through on that driver.
+- **A new column the code reads or writes is not a patch**, even for a security fix. `cargo update` pulls a 0.x.PATCH
+  without asking, the framework doesn't check for pending migrations at start (laravel-rust 0.3.0: the app starts
+  without a warning, only `migrate:status` says `pending`), and every query on the missing column is a 500. Measured:
+  a middleware that noted the session on the remember row at each request gave every remembered browser a 500 on
+  every page, `/` and the logout included, until `migrate` ran. An app whose deploy runs `migrate --force` before
+  switching is safe; every other way isn't, and a CHANGELOG line doesn't reach someone running `cargo update`. Ship
+  such a fix in the next 0.MINOR; a patch takes only migrations the old and the new code both run without (an
+  index, a column nothing reads yet). Prove it: migrate with the old binary, start the new one without `migrate`,
+  sign in and browse.
   To show the public API is untouched: unpack the published `.crate` and the one `cargo package` builds and
   `diff -r` them; identical `src/` is a stronger proof than semver-checks and lists exactly what else changed.
 - **A new framework minor is a breaking release of the package** when framework types appear in its public API
   (`ServiceProvider`, `Request`, gates taking `&Request`): `laravel-rust = "0.2"` in a package that was on "0.1" means
   the next minor of a 0.x package (devtools 0.2.1 → 0.3.0), with a CHANGELOG line saying which version apps on the old
   framework stay on. Raise the minimum, then delete code that only served older framework versions.
-- **Taking over a third-party crate** (e.g. localisation, because its author pinned laravel-rust 0.1): copy it into
-  `packages/`, keep its licence and a line on its origin in LICENSE, README and CHANGELOG, raise it to our lints and
+- **Taking over a third-party crate** (e.g. localization, because its author pinned laravel-rust 0.1): copy it into
+  `packages/`, keep its license and a line on its origin in LICENSE, README and CHANGELOG, raise it to our lints and
   docs requirement, and leave out what no app uses instead of maintaining it. `publish = false` until reviewed.
   **The registry download is not the whole project:** crates often leave tests out of the `.crate`
   (`exclude = ["!tests/app.rs"]`, `autotests = false`, explicit `[[test]]` lists). Read the original's Cargo.toml and
-  its git repository; count tests per public middleware and provider, not only the total. The copied localisation
+  its git repository; count tests per public middleware and provider, not only the total. The copied localization
   had 96 green tests and none for its locale middleware (query, cookie, `Vary`, no cookie on error pages).
 - **Cut by concern like Laravel:** authentication (login, registration, reset, verification, 2FA — like Fortify) is
-  one package, authorisation (roles, permissions) another; 2FA reaches too deep into login to be its own package.
+  one package, authorization (roles, permissions) another; 2FA reaches too deep into login to be its own package.
 - A test harness that runs one test in a child process must check "1 passed", not only the exit code — a typo in the
   test name runs 0 tests and passes.
 - **Moving the history out:** `git subtree split --prefix=packages/<name>`, then `git filter-repo --message-callback`
@@ -584,16 +649,30 @@ CHANGELOG.md  LICENSE           Keep a Changelog; MIT
 SECURITY.md                     private reporting via GitHub, latest 0.x minor gets fixes; repo only, not in the crate
 rustfmt.toml  clippy.toml  deny.toml  .gitignore (/target, /node_modules)
 scripts/rust-like-ci.sh         CI's Rust jobs with the pinned Rust, in Docker (with its own Postgres when needed)
+scripts/deny-like-ci.sh         the Dependencies job locally; scripts/check-spelling.sh  American spelling
 .github/rust-version            the Rust CI checks with (e.g. 1.100.1)
 .github/workflows/ci.yml  .github/workflows/rust-version.yml  .github/dependabot.yml
 AGENTS.md  CLAUDE.md (@AGENTS.md)  .agents/skills/
 ```
 
 Copy `rustfmt.toml`, `clippy.toml`, `deny.toml`, `scripts/`, `.github/`, the frontend config and the lint table from
-the newest package repository and change only names; a package does not invent its own CI. The lints are the
-Pragmatic Rust Guidelines set plus ours (`unwrap_used`, `expect_used`, `panic` denied, `allow_attributes` warned),
-written as `[lints.rust]` / `[lints.clippy]` in the crate, and `lib.rs` adds
-`#![warn(missing_docs, missing_debug_implementations)]`.
+the newest package repository and change only names; a package does not invent its own CI. **One lint list for
+every package:** the Pragmatic Rust Guidelines set plus ours (`unwrap_used`, `expect_used`, `panic`, `todo`,
+`dbg_macro` denied, `allow_attributes` warned, `multiple_crate_versions` allowed with its reason) as `[lints.rust]` /
+`[lints.clippy]` in the crate (`[workspace.lints.*]` when a macro crate makes it a workspace), and the top of
+`lib.rs`:
+```rust
+#![cfg_attr(docsrs, feature(doc_cfg))]   // docs.rs shows which feature an item needs
+#![warn(
+    missing_docs,
+    missing_debug_implementations,
+    clippy::clone_on_ref_ptr,
+    clippy::missing_errors_doc,
+    clippy::must_use_candidate
+)]
+```
+An app's workspace lints (`laravel-rust-project-setup` §2) are a different list on purpose: an app may leave out
+`missing_errors_doc` and `must_use_candidate`, a public crate may not.
 
 ### Cargo.toml
 
@@ -615,17 +694,18 @@ include = [                                 # anchored with / (§9)
 ]
 
 [package.metadata.docs.rs]
-features = ["laravel-rust/database-postgres", "ui"]   # §9: no driver, no build
+all-features = true                                  # with doc_cfg, each item names the feature it needs
+features = ["laravel-rust/database-postgres"]        # §9: no driver, no build
 
 [dependencies]
-laravel-rust = { version = "0.2.0", default-features = false, features = ["database"] }  # the oldest that works
+laravel-rust = { version = "0.3.0", default-features = false, features = ["database"] }  # the oldest that works
 ```
 
 - No `publish = false`, no `homepage`/`documentation` (docs.rs is found by default).
 - Keywords: at most five, lowercase, each **at most 20 characters**. Only crates.io itself checks the length, when
   the version is published; `cargo package` and `cargo publish --dry-run` let a longer one through.
 - The framework requirement names the oldest version the package works with; CI's minimum job proves it.
-- A dependency gets a comment saying why the framework doesn't cover it and its licence (read it from the crate's own
+- A dependency gets a comment saying why the framework doesn't cover it and its license (read it from the crate's own
   Cargo.toml, not from memory), or that it already comes with the framework.
 - `resources/js/tests` stays out of the crate; `cargo package` warns that `tests/*.rs` aren't included — that's fine.
 
@@ -641,12 +721,12 @@ weekly). Jobs:
 | **laravel-rust minimum** | `cargo update -p laravel-rust --precise <minimum from Cargo.toml>`, then clippy and tests |
 | **Rust (stable)** | clippy and tests on the newest stable, `continue-on-error`, a warning instead of red |
 | **MSRV** | `cargo check --all-targets --all-features --locked` on `rust-version` |
-| **Dependencies** | `cargo-deny-action` (`rust-version` set, its image's own Rust is too old) |
+| **Dependencies** | `cargo-deny-action` (`rust-version` set, its image's own Rust is too old); `cargo shear --deny-warnings --locked` (installed by pinned version, `ignored-paths` for migrations, trybuild cases and doctest frames); `scripts/check-spelling.sh` (American spelling outside the CHANGELOG's old entries) |
 | **Frontend** (with a UI) | Node 24; `npm ci`, `npm audit`, `npm run types:check` (tsc), `npm run check` (vite-plus: oxfmt, oxlint type-aware), `npm test` (Vitest, happy-dom), against the shadcn stand-ins (§9) |
 
 Tests that need a database bring a Postgres service in every job that runs them
 (`services: postgres`, `DATABASE_URL=postgres://postgres:postgres@localhost:5432/laravel`); a package with no
-database (localisation) needs none. `rust-version.yml` proposes the newest stable once a week as a pull request.
+database (localization) needs none. `rust-version.yml` proposes the newest stable once a week as a pull request.
 `scripts/rust-like-ci.sh` runs the Rust job's steps locally with the pinned version, against a Postgres of its own.
 
 ### README outline
@@ -664,7 +744,8 @@ application; report vulnerabilities as described in SECURITY.md (absolute GitHub
 ## <topic sections>        what the package does, in the words of its API
 ## The routes              table: method, path, with ui, as JSON
 ## Console                 table of commands
-## Without Inertia         Weg 2: core only, an example with plain HTML views
+## Without Inertia         core only (§7), an example with plain HTML views
+## TypeScript              (with a `typescript` feature) the prop types an app's `#[derive(Page)]` passes on
 ## Configuration
 ## Updating                (with a UI) one sentence: run `laravel <pkg>:ui` after `cargo update`
 ## Limitations
@@ -679,15 +760,35 @@ docs.rs ignore it. Link it from the README and the crate docs with an absolute
 settings, or the "Report a vulnerability" button SECURITY.md points to doesn't exist.
 
 A section the package doesn't need is left out, never filled with "not applicable". Code in the README compiles
-against the released version (doctest it where it can be one). Every claim (table names, status codes, licences)
+against the released version: a doctest, `no_run` with a hidden frame when it needs an app, never `ignore` without
+a reason written next to it (the same for `src/` doc comments). The crate compiles the README with
+`#[cfg(doctest)] #[doc = include_str!("../README.md")] struct ReadmeDoctests;`, or the framed copies below. Every claim (table names, status codes, licenses)
 checked against the code before it goes in.
+
+Doctest the README without showing the frame: GitHub prints rustdoc's hidden `# ` lines as they are (one README had 237
+of 732 lines of them). Keep the README's blocks as plain ```` ```rust ```` code a reader would write, and the framed
+copies in `docs/readme-examples.md`, which the crate compiles with
+`#[doc = include_str!("../docs/readme-examples.md")] #[cfg(doctest)] struct ReadmeExamples;`. A frame every example
+shares (the app's `User` model) is one file, `docs/doctests/user.rs`, pulled in with a single hidden line
+`# include!(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/doctests/user.rs"));`, in `src/` doc comments too. Put
+`/docs/**` into `include`, and `docs/doctests/*.rs` into cargo-shear's `ignored-paths`. A test (`tests/readme.rs`)
+compares each README block with the framed copy minus its hidden lines, so they can't drift. A translated README is
+compared without comments. Fences indented in a list are found too, or such an example quietly stops being compiled.
 
 ### Versions and changelog
 
 - Semver as Cargo reads it for 0.x: **0.MINOR** for anything breaking, **0.x.PATCH** for fixes and additions.
+  **The semver rule** (the same words in `laravel-rust-session-start` §10): additive is a patch; whatever an app could
+  rely on breaks only in a new minor, including accepting less than before (a refused input, a stricter limit, a
+  program that no longer starts). Only a security fix may ship such a break as a patch, with an Upgrading note in the
+  CHANGELOG. A crate that registers through `inventory` releases a minor only together with every package that depends
+  on it.
 - Breaking: the public Rust API, route paths and their prefix default, page props, component names, translation keys,
   a newly required shadcn component, the flag's name, a console command's name or arguments, a migration an app must
-  react to, and a new framework minor when framework types are public (§9).
+  react to, and a new framework minor when framework types are public (§9). A page prop counts in its TypeScript type
+  too: an existing field that becomes optional or may be missing (`passkeys: boolean` → `passkeys?: boolean`) breaks
+  an app's own code that reads it as `boolean`, so it is a minor even when `cargo semver-checks` sees no Rust change.
+  Only a **new** optional field fits a patch (see "Typical mistakes").
 - `CHANGELOG.md` in the Keep a Changelog format: one section per version with its date, `Added` / `Changed` /
   `Fixed` / `Removed`; a breaking change says what an app does about it. The first release says where the package
   comes from (it grew inside an application, or the crate it was taken over from).
@@ -743,7 +844,7 @@ A release on crates.io is final; a mistake is fixed by a new version and, when i
   its own with Playwright tests. The crate's `readme` is the repository's `README.md` (`readme = "../../README.md"`),
   so GitHub and crates.io still show the same text.
 - **Prebuilt bundle instead of `devtools:ui`**: the toolbar is standalone, not part of the app's pages, so it ships
-  built, with the licences of what it bundles, and its own components instead of the app's shadcn/ui.
+  built, with the licenses of what it bundles, and its own components instead of the app's shadcn/ui.
 - **Release build job**: it checks that a release build contains none of the developer tools.
 - **No Postgres**: its tests run on in-memory SQLite.
 - **Switch**: `.env` and debug builds (§3).
@@ -773,7 +874,7 @@ A release on crates.io is final; a mistake is fixed by a new version and, when i
 - A `.env` switch next to the DB flag; the flag guarding the checks instead of the routes.
 - The UI reads data past the public API (direct query, private module).
 - The UI imports something of the app besides `@/components/ui/*`, has base components handed in, copies shadcn
-  components into the package, or hard-codes colours.
+  components into the package, or hard-codes colors.
 - `<pkg>:ui` writes the pages although a shadcn component they import is missing → the app's build breaks later with
   a less helpful message.
 - Unanchored `include` patterns → `cargo package` trips over `node_modules/*/README.md`.
@@ -785,6 +886,18 @@ A release on crates.io is final; a mistake is fixed by a new version and, when i
   including the link a temporary file name may already be — or leaves a fixed-name temporary file behind on failure.
 - A generator that drops handlers with non-ASCII names without a word, or compares listed file names without NFC.
 - A runtime that copies a framework rule, checked only against hand-picked examples.
+- A `const fn` check that panics (path, name, format) behind a macro the package's users call: in a `const` item it
+  fails the build, but `let x = the_macro![…]` only panics when it runs. Put the macro's expression in `const { … }`
+  (inline const, Rust 1.79), so every form is checked at compile time; for a patch release that only moves
+  guaranteed panics to the build, `cargo semver-checks --release-type patch` stays green (laravel-rust-support 0.1.1).
+- A `compile_fail` doctest as the only proof of such a check: it passes for *any* error, a missing `include_str!`
+  file or a typo included, and rustdoc compares the `E0080` after `compile_fail` only on nightly. Make the snippet
+  fail only by the check (input that exists and is otherwise valid), build the same line once in a scratch example
+  and read the error, and keep a valid twin that compiles. Remove the `const { }` once: the doctest must go red.
+- A test that counts any panic as a refusal (`catch_unwind(..).is_err()`): an index out of bounds inside the check
+  passes as well, and mutants in the check survive. Downcast the payload (`&str`, then `String`) and compare the
+  message; test the accepted edge cases too (`.a`, `..x`, a name exactly as long as a prefix, an input shorter than
+  it). Prefer `split_at_checked` over hand-written length checks in `const fn` parsers: no index can go wrong.
 - Settings folded into the switch's value (`{"enabled": true, "areas": …}`) → a second way to switch, and switching
   off can lose them.
 - A settings flag named other than `<package>_<what>` (`mcp-access.areas`) → found only after the release, when the
@@ -812,12 +925,12 @@ A release on crates.io is final; a mistake is fixed by a new version and, when i
   intra-doc links (``[`Catalog`](crate::Catalog)``) land as text in the TS JSDoc. Prove the types with real values:
   serialize them in a test and check the JSON with `satisfies` against the generated declarations; ts-rs doesn't
   check that it matches serde (laravel-rust-inertia §7).
-- A public function that reads by a caller's list with `.is_in(ids)` → laravel-rust-database 0.2.0 binds one parameter
+- A public function that reads by a caller's list with `.is_in(ids)` → laravel-rust-database (0.2.0 and 0.3.0) binds one parameter
   per id, and Postgres refuses more than 65 535 (`too many arguments for query`, a clean `Err`, nothing half done).
   Name the limit under `# Errors` or read in chunks; a test with a second holder's row proves the filter is there at all.
-- `MenuItem { flag: "permissions" }` typed by hand → `<flag as Feature>::NAME` (§4).
+- `MenuItem::new(.., "permissions")` with the flag typed by hand → `<flag as Feature>::NAME` (§4).
 
-- Reading a framework cookie through `laravel::cookie::decrypt_value` → it is `pub(crate)` in laravel-rust 0.2; a
+- Reading a framework cookie through `laravel::cookie::decrypt_value` → the `laravel::cookie` facade doesn't export it (laravel-rust 0.2 and 0.3); a
   package decrypts with `request.encrypter()?` itself and names the gap in a comment, until the framework exports it.
 - A package's HTML page (login, panel) with a hand-written `escape` for the CSRF token → `laravel::session::csrf_field()`
   returns the escaped field. Package views (`laravel::view`) need the `minijinja` feature, which a package built with
@@ -839,15 +952,72 @@ A release on crates.io is final; a mistake is fixed by a new version and, when i
   waiting one must run meanwhile.
 - Trusting `cargo semver-checks` for a changed type of a `pub` field (`Option<bool>` → an enum) → it has no lint for
   that and reports "no semver update required"; such a change is breaking all the same (new minor in 0.x).
-- A UI state the browser keeps (`localStorage`) honoured on every screen → a place chosen on a desktop, or kept from an
+- Teaching an existing derive to accept a type it refused (a `Timestamp` field described as `string`) by rewriting
+  the field's type by name → a type of the app's own by that name that worked before breaks. Autoref/autoderef
+  specialization (pick the old path when the type has the trait, the new one otherwise) closes that hole but opens
+  others the compiler checks before any method is chosen: every type the expansion names must be well-formed
+  (`Wrapper<String>` fails the app's `T: Copy`), tuples can't hold an unsized alias, and a blanket trait method of
+  the same name in the app's scope wins the lookup. Two reviews found four breaks; `cargo semver-checks` sees none of
+  them. In a patch, leave such a derive as it is and point to the attribute macro the type can carry instead (a
+  type of its own with `#[typescript]`); take the change only into a minor, with trybuild `pass` cases against the
+  published version (laravel-rust 0.3.0, ts-rs 12).
+- A UI state the browser keeps (`localStorage`) honored on every screen → a place chosen on a desktop, or kept from an
   older version, comes back where it no longer fits (a toolbar across a phone's lower edge). Derive what is shown from
   the kept value and the screen, and keep the value unchanged; a fix that changes only the default misses every browser
   that already stored one.
 
+- A 0.x **minor** of a package that registers through `inventory`/`linkme` (wayfinder's pages, menus, permission
+  catalogs), released alone → Cargo can't unify it with the `0.y` the dependent packages ask for, the graph holds
+  two copies with two registers, and the app's command reads only one: every page of the dependent packages vanishes
+  from the generated output, without an error (seen: wayfinder 0.4 on a branch, all 12 pages of the authentication
+  package gone from `pages.ts`). Keep such a change additive and release it as a patch, or release every dependent
+  package with it. `cargo tree -i <crate> -d` shows the split; compare the app's generated output before and after.
+- Comparing the sha256 of a `.crate` across commits → `cargo package` writes the HEAD commit into
+  `.cargo_vcs_info.json`, and in a workspace the main crate's embedded `Cargo.lock` names the macro crate's checksum:
+  any commit after the review, even one touching only `package.json`, changes both hashes. Put everything of the
+  release into the release commit before the review; if something came after, unpack both and `diff -r` (only
+  `.cargo_vcs_info.json` and that one `checksum` line may differ), and report the hashes of the release HEAD.
+- Hashing a `.crate` in a clone that lies below a folder with `.cargo/config.toml` holding `[patch.crates-io]` → cargo
+  reads every config up the path, so `cargo package` resolves with the patch, rewrites the lock it packs
+  (`[[patch.unused]]` or a path entry) and the sha256 differs from a clean clone's and from crates.io's. Hash only in
+  fresh clones under a path with no such config (no `.cargo/config.toml` in any parent folder), two of them, and compare.
+- A handler that takes `Request` before another extractor → "this function can't handle requests" (`Handler` not
+  implemented). `Request` is the **last** argument (laravel-rust 0.3.0).
+- A public handler (`roles::edit`) that gains an extractor in a patch, `Request` for something the page now shows →
+  a router takes any arity, so apps that mount the package's routes notice nothing, but an app that calls the handler
+  itself no longer compiles: that is a break, as the CHANGELOG already calls it for other handlers. `cargo
+  semver-checks` reports it (`function_parameter_count_changed`) **only with the feature that compiles the handlers**
+  (`ui`); without it, it says "no semver update required". Run it for every public feature set, and move what needs
+  the new argument to the next minor (laravel-rust 0.3.0, semver-checks 0.52).
+- Saving a set (a role's permissions) by writing only the difference, `added = after − before`, with `before` read
+  through a filter (only what the catalog declares now) while the rows that stay are chosen from `after` → a row that
+  is stored but outside `before` (a switched-off group's permission, a name no module declares any more) and is in
+  `after` stays **and** is inserted again: `duplicate key … unique` with a 500, where the old "delete all, insert all"
+  worked. Diff against the same set the rows are kept from: keep `after ∩ before` (plus what is kept by rule), so
+  whatever is new is deleted first if stored and inserted once. Test every combination of {kind of row} × {stored and
+  given, stored and left out, only given}, with a check that counts rows (`count == 1`), on every driver
+  (laravel-rust 0.3.0).
+- An event dispatched after the row is deleted that carries only its id → an app's listener (an audit entry) can no
+  longer name what was deleted. Put what a listener needs to say what happened (name, kind) into the event, as the
+  role events carry the role (`#[non_exhaustive]` makes it additive).
+- A per-request value the package sets up (a locale scope, a context) that the README tells apps to rebuild with
+  `new` for their own choice → the rebuilt value loses whatever the package's middleware put in from configuration
+  (here: sending Inertia translations once), and every page sends them again; the middleware also keeps reporting its
+  own choice (a `Content-Language` header naming the detected language). Give a `with_<field>(self, …)` that changes
+  one thing and keeps the rest, let the middleware note what the app switched to, and show that in the README. Test
+  with an app middleware in the test app, not only the package's own path (laravel-rust 0.3.0).
+- A limit (tries to issue a token, guesses at a password) only as middleware on the package's own route → an app's own
+  form and another package that call the same public function (`create_token`) run unlimited (OWASP API4:2023). Make
+  the middleware public for routes that check a password, and count in the operation itself too, but only in a request
+  (`laravel::context::Context::current().is_some_and(|c| c.is_request())`), so jobs, seeders, console commands and
+  tests without a request stay free; the middleware marks its request with a hidden context value
+  (`laravel::context::add_hidden`) so a try counts once. A stricter limit on what used to pass is a patch only as a
+  security fix with an Upgrading note (laravel-rust 0.3.0).
+
 ## Review checklist
 
 - [ ] Core builds and its tests pass **without** `ui`; Inertia only behind `ui`.
-- [ ] Exactly one `#[flag(name = "<package>")]` in front of the routes, on/off only; further settings in a flag of their own named `<package>_<what>`; checks, revoking and the settings page work while it is off; no env/trait/always-on switch (DevTools, localisation and Wayfinder excepted, §3).
+- [ ] Exactly one `#[flag(name = "<package>")]` in front of the routes, on/off only; further settings in a flag of their own named `<package>_<what>`; checks, revoking and the settings page work while it is off; no env/trait/always-on switch (DevTools, localization and Wayfinder excepted, §3).
 - [ ] Filters drop what doesn't parse (echo `null`) and list nothing for a valid value naming nothing; date filters use checked arithmetic, both calendar edges tested (§9).
 - [ ] Every UI action reachable as Rust function, JSON (`wants_json`) and console command (`app.discover`).
 - [ ] Routes under a prefix the app chooses, guarded by the flag; pages work without a menu entry.
@@ -858,7 +1028,7 @@ A release on crates.io is final; a mistake is fixed by a new version and, when i
 - [ ] UI imports nothing from the core but its public API.
 - [ ] Who-may checks go through a trait/gate the app implements; no app roles or admin names in the package.
 - [ ] Texts de + en inside the package; props, component names, keys and required shadcn components treated as semver API.
-- [ ] README follows the §10 outline: six install steps, `<pkg>:ui` sentence and shadcn list at Install, Updating, Weg 2 example; README.de.md says the same.
+- [ ] README follows the §10 outline: six install steps, `<pkg>:ui` sentence and shadcn list at Install, Updating, "Without Inertia" example; README.de.md says the same.
 - [ ] No private type in a public signature; `i64` ids.
 - [ ] Errors as documented constants and in `MESSAGES` (names prefixed with the package); the app takes the list, no copy of the text (§0).
 - [ ] Secret names, rate-limit keys and stored random secrets through `laravel-rust-support` (`is_secret_name`/`SecretNames`, `ClientKey`, `sha256_hex`/`same_hash`), no own list or hash.
@@ -873,7 +1043,7 @@ A release on crates.io is final; a mistake is fixed by a new version and, when i
 - [ ] A command that writes into the app stops at files without its header and at symbolic links, writes each file through a `tempfile` that `Drop` removes on failure, keeps `umask` permissions, and writes nothing then (§9).
 - [ ] Header checks a test request can't reach (twice, bytes beyond visible ASCII) are unit-tested on a `HeaderMap`, with a counter-proof (§9).
 - [ ] Repository layout, lint set, `deny.toml`, `scripts/` and CI jobs as in §10; actions pinned; all jobs green.
-- [ ] Cargo.toml: English description, MIT, repository, readme, ≤ 5 keywords of ≤ 20 characters each (checked by hand, the dry run doesn't), valid categories, anchored `include` list with the UI folders, docs.rs features with the driver, dependency comments with checked licences; framework minimum proven by the minimum job; `cargo package` file list read.
+- [ ] Cargo.toml: English description, MIT, repository, readme, ≤ 5 keywords of ≤ 20 characters each (checked by hand, the dry run doesn't), valid categories, anchored `include` list with the UI folders, docs.rs features with the driver, dependency comments with checked licenses; framework minimum proven by the minimum job; `cargo package` file list read.
 - [ ] package.json (with a UI, or Wayfinder's runtime) private, only for the checks; `npm audit` clean.
 - [ ] Crate name free on crates.io (checked before naming the repository and before the first publish), and not the bare name of a framework part.
 - [ ] CHANGELOG entry for the version; crate and tag versions equal; tag pushed after the publish.

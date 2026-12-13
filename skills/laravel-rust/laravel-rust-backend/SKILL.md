@@ -1,13 +1,13 @@
 ---
 name: laravel-rust-backend
-description: Backend patterns and traps for Laravel for Rust apps beyond the starter skills — i64 ids (not the starter's u64), one action per operation shared by handler, console and MCP, one way per thing, model updates that leave memory stale, transactions that swallow everything, row locks for rules across rows (the last admin), enum columns that fail on unknown stored values, moving data out of old tables in a migration, input structs without serde(flatten), a left-out field means unchanged (never serde(default) on a bool), transforms that only run on Valid<T>, runtime module switches as an enum with typed feature flags, per-user language, the language of mail to someone who chose none, texts outside a request and plural messages (CLDR via ICU4X), mail and job timeouts (lettre, spawn_blocking), errors whose headers only exist after the response boundary (429 Retry-After), private types in package handlers, console commands (language scope, exit codes, &mut Console, no terminal, password links without a request), and running the built-in WebSocket server. Use when writing handlers, actions, models, migrations, input structs, feature flags, localisation, mail, jobs or console commands.
+description: Backend patterns and traps for Laravel for Rust apps beyond the starter skills — i64 ids (not the starter's u64), one action per operation shared by handler, console and MCP, one way per thing, model updates that leave memory stale, transactions that swallow everything, row locks for rules across rows (the last admin), enum columns that fail on unknown stored values, moving data out of old tables in a migration, renaming a table in a migration (sequence, indexes, a refusal whose way out works), input structs without serde(flatten), format rules that accept more shapes than the column holds (hex_color), a left-out field means unchanged (never serde(default) on a bool), transforms that only run on Valid<T>, runtime module switches as an enum with typed feature flags, per-user language, the language of mail to someone who chose none (only a mail bound to the asking browser follows the request), background tasks that start without the language scope, texts outside a request and plural messages (CLDR via ICU4X), mail and job timeouts (lettre, spawn_blocking), jobs whose clean-up a worker's timeout skips, errors whose headers only exist after the response boundary (429 Retry-After), private types in package handlers, console commands (language scope, exit codes, &mut Console, no terminal, password links without a request), running the built-in WebSocket server, and forms sent to an address without a route (0.3's GET/HEAD-only fallback). Use when writing handlers, actions, models, migrations, input structs, feature flags, localization, mail, jobs, console commands or fallback routes.
 ---
 
 # Laravel Rust: backend patterns and traps
 
-Checked against **laravel-rust 0.2.0**. Base: the framework skills `writing-laravel-rust-apps`,
-`database-and-models`, `validation-and-input`, `queues-and-workflows`, and the bundled docs
-(`.agents/skills/writing-laravel-rust-apps/scripts/docs-path.sh`). Never guess an API from Laravel PHP.
+Checked against **laravel-rust 0.3.0**. Base: the
+framework skills `writing-laravel-rust-apps`, `database-and-models`, `validation-and-input`, `queues-and-workflows`, and
+the bundled docs (located by the `writing-laravel-rust-apps` skill's docs script). Never guess an API from Laravel PHP.
 
 ## 0. Code is written for people to read and check
 
@@ -35,7 +35,7 @@ Wrong: a generic `ResourceService<T, R: Repository>` with one implementor; a `pr
 ## 1. Ids are `i64` — the starter's `u64` is wrong for us
 
 **Contradiction:** since 0.1.5 `laravel new --rust` generates `User::id: u64`, and the framework skills' examples use
-`u64` (community PR laravel/rust#129, template only; unchanged in 0.2.0). **Rule:** primary and foreign keys stay
+`u64` (community PR laravel/rust#129, template only; unchanged in 0.3.0). **Rule:** primary and foreign keys stay
 `i64`. **Why:** `docs/models.md` still names `i64` for auto-increment keys; Postgres has no unsigned `bigint`;
 switching touches every model, test and package API for no gain. Re-evaluate only when the framework docs themselves
 move to `u64`. When you sync a new starter, don't take this change over.
@@ -45,7 +45,7 @@ move to `u64`. When you sync a new starter, don't take this change over.
 ### 2.1 Logic lives in an action, never only in a handler
 
 Handlers, console commands, jobs and MCP tools call the same `src/actions/<domain>.rs` function, which does
-authorisation-relevant checks, validation that isn't on the input struct, the write and the follow-ups. Half in the
+authorization-relevant checks, validation that isn't on the input struct, the write and the follow-ups. Half in the
 handler, half in an action means the second caller (console, MCP) skips half the rules. Policies and validation are
 the same for every caller; check policy and record **before** validating input.
 
@@ -89,7 +89,7 @@ reload the model.
 
 See `laravel-rust-security` §3.3: `if` before `update!` races; filter in the query and check the row count.
 
-### 3.3 A transaction takes everything with it — but it doesn't serialise
+### 3.3 A transaction takes everything with it — but it doesn't serialize
 
 Inside `db::transaction` every query joins — also model queries not using `tx`, and the database cache, session and
 queue stores. Nested `db::transaction` is a savepoint. An `invalid!` inside rolls back everything written before it,
@@ -125,15 +125,44 @@ without the one the first took. Put the check in one function and call it from e
 (switch off, revoke a right, delete), so form, JSON, MCP and console share it (§2.1). Lock only on saves that may take
 something away (here: `is_active` false); every other save goes without the lock.
 
+**The re-read covers only the locked row's own columns, and only if it was updated** (checked on 0.3.0, Postgres 17).
+After the wait, Postgres checks the `WHERE` again (EvalPlanQual) only when the other transaction *updated* the locked
+row, and even then an `EXISTS` on another table reads the old snapshot. A filter that lives in another table — `has`,
+`doesnt_have_where` — is therefore not re-checked: `Project::query().doesnt_have_where(Project::members,
+ProjectMember::role.eq(ProjectRole::Lead)).lock_for_update()` waits behind a transaction that locked the project (its
+own `lock_for_update` before changing the team) and made someone lead, and then still returns the project as "without
+a lead". The next statement sees the new state (READ COMMITTED takes a snapshot per statement). **Rule:** after such a
+lock, read the related rows again and decide on that read (skip a project whose team has a lead by now), not on the
+locking query's filter. Reproduce in psql: A `begin; select id from p where id = 1 for update; update m set role =
+'lead' where …; select pg_sleep(2); commit;`, B `select id from p where not exists (select 1 from m where m.pid = p.id
+and role = 'lead') for update;` started during the sleep — B returns the row anyway.
+
 **Testing it:** a "race" test in `#[laravel::test]` that sends two requests through `task::map` runs them on one
 connection, one after the other — it stays green without the lock and only proves the outcome. Prove the lock itself:
-record the statements with `db::listen` and require `BEGIN` → the lock → `update`, with no `COMMIT` in between,
-compared case-insensitively. Anchor the lock at both ends, as in `laravel-rust-testing` §6: `starts_with` on the
-select and its table and filter, and `ends_with(r#"order by "id" asc for update"#)`. A bare `contains("for update")`
-stays green for `for update skip locked` (skips the locked rows, so the count is wrong) and `for update nowait`
-(fails instead of waiting); neither is the lock you meant. Counter-check by removing `lock_for_update`, then
-`order_by`, then by appending `.skip_locked()` and `.no_wait()`: the test must go red each time. Touch the source file
-before each run, or cargo tests the old build.
+record the statements with `db::listen` and require the start of the app's transaction → the lock → `update`, with
+no end of it in between, compared case-insensitively. Since 0.3 a test's own transaction makes the app's one a
+savepoint: `db::listen` sees `savepoint laravel_savepoint_N` … `release savepoint laravel_savepoint_N`, not `begin` …
+`commit` (`laravel-rust-testing` §6). Anchor the lock at both ends, as in `laravel-rust-testing` §6: `starts_with` on
+the select and its table and filter, and `ends_with(r#"order by "id" asc for update"#)`. A bare
+`contains("for update")` stays green for `for update skip locked` (skips the locked rows, so the count is wrong) and
+`for update nowait` (fails instead of waiting); neither is the lock you meant. Counter-check by removing
+`lock_for_update`, then `order_by`, then by appending `.skip_locked()` and `.no_wait()`: the test must go red each
+time. Touch the source file before each run, or cargo tests the old build.
+
+**A count under `lock_for_update` deadlocks on MySQL and MariaDB while nothing matches yet** (checked on 0.3.0,
+MySQL 8.4, MariaDB 11.8). A limit such as "at most N grants per person" counts `… FOR UPDATE` and then inserts. When
+the person has no row yet, InnoDB locks only the gap in the index where that row would go, and gap locks don't
+conflict: two first requests at the same moment both get it, both insert into that gap, each waits for the other, and
+the database ends one with `1213 Deadlock found when trying to get lock` — a `500` for the second request. With one
+row already there the record lock serializes them and nothing happens, so the bug only shows on a person's very first
+rows. Postgres (an advisory lock per key) is not affected. Run such a count-then-insert in
+`db::transaction_with_attempts(3, …)` instead of `db::transaction`: the retry sees the other's committed row and counts
+it. If it still fails after the last attempt, answer something a client can retry (`503` with `Retry-After`) rather
+than a bare `500`. A listener with `at_dispatch` runs again on each attempt (its database writes roll back with the
+failed one, effects outside the database don't); listeners that wait for the commit hear the event once. Prove it
+with the app on its own connections (`laravel-rust-testing` §6, "A real deadlock needs an app without
+`refresh_database()`"): ten rounds of two first exchanges through `task::map` on MySQL — `[200, 500]` with
+`db::transaction`, `[200, 200]` with the retries.
 
 **One row locked against a foreign key — and the row that is gone after the wait.** Locking a parent row
 `FOR UPDATE` makes every insert that references it wait: the foreign-key check takes `FOR KEY SHARE` on the parent,
@@ -185,6 +214,13 @@ the framework builds itself (`queue::tables!`, sessions, cache) must check what 
 - Say per database what holds: Postgres rolls DDL back with the transaction, MySQL commits every change of a table at
   once, so a failed upgrade there stays half done; sequence fixes written only for Postgres don't hold elsewhere.
   Write it under the package's limitations instead of promising it for all.
+- A later migration that drops the old columns guards on **the copy having run**, not on "every old row has its
+  copy": the new table lives on in between, and its owner may delete rows there (a second factor switched off, an
+  admin reset), so a missing copy then means "removed since", and a data-based guard stops exactly the deploy that
+  should drop those leftovers. Ask the `migrations` table instead (checked on 0.3.0, which records each migration in
+  the transaction that ran it): `db::query!(tx, "SELECT COUNT(*) FROM migrations WHERE migration = {THE_COPY}")` with
+  the copying file's name without `.rs`; a misspelled name already fails the test database's own migrate. Test: copy,
+  delete a row in the new table, drop — it goes through and the deleted row doesn't come back.
 - Mark what moved when the new home treats it specially (here `issued_without_checksum = true`), so the special
   case covers those rows only and not every new row that looks alike.
 - After explicit ids, set the Postgres sequence beyond the highest id the **old** sequence ever gave, deleted rows
@@ -197,9 +233,35 @@ the framework builds itself (`queue::tables!`, sessions, cache) must check what 
   captured with a small `tracing::Subscriber` under `tracing::subscriber::set_default` (the test runtime is
   current-thread).
 
+#### 3.5.1 Renaming a table, and rewriting stored names (checked on 0.3.0, Postgres 17)
+
+**Symptom:** a migration that renames a table and then its primary key fails with
+`constraint "old_pkey" … does not exist`; after a rename that went through, `\d new` still shows `old_id_seq` and the
+old index names.
+**Cause:** `tx.schema().rename("old", "new")` on Postgres renames the table **and** its `old_pkey` constraint, but not
+the id sequence and not the other indexes.
+**Rule:**
+- Don't rename the primary key yourself. Rename each index in an `alter` (`table.rename_index("old_name_unique",
+  "new_name_unique")`), and the sequence on Postgres only:
+  `if tx.driver() == Driver::Postgres { tx.query("ALTER SEQUENCE old_id_seq RENAME TO new_id_seq").statement().await?; }`.
+- A foreign key of another table keeps working across the rename, but keeps its old name; drop it by its old name
+  (`drop_foreign("projects_old_id_foreign")`, `drop_index(..)`), rename the column, and add it again.
+- `tx.query` takes only a string the compiler can trust (`SqlSafeStr`, a literal): a `format!` doesn't compile.
+  Keep per-table SQL as `const` literals and loop over them. `db::query!(tx, "… {value}")` binds values instead, and
+  a literal brace inside an SQL string (a JSON literal `'{"a":1}'`) is taken for a placeholder: bind the JSON text
+  as a variable. To rewrite a jsonb array of names (token abilities, OAuth scopes), read it into a newtype with
+  `#[derive(Serialize, Deserialize, db::Json)] struct Names(Vec<String>)` inside a `#[derive(db::FromRow)]` row,
+  change it in Rust, and write it back with `UPDATE … SET abilities = {row.names} WHERE id = {row.id}`.
+- A migration that can't decide something on its own (a new required parent for existing rows) refuses with
+  `laravel::Error::msg(..)` before changing anything, and its message names a way out that really goes through. Test
+  that way, not only the refusal: build the old schema with the old migration (`#[path]`), insert a row as the old
+  version wrote it, see the refusal, follow the message step by step, migrate again, and assert the result.
+- Logs (audit entries) written before the rename keep the old names: they are history. Map old to new where they are
+  shown, not in the stored rows.
+
 ### 3.6 An enum column fails the whole model on a value it doesn't know
 
-**Symptom:** after a variant is removed or renamed, loading the model fails ("unknown variant `lager`, expected
+**Symptom:** after a variant is removed or renamed, loading the model fails ("unknown variant `warehouse`, expected
 `manager` or `crm`"); for `User` that is a 500 at sign-in for everyone with the old value.
 **Cause:** `#[derive(Enum)]` decodes the text through serde (`db::__decode_enum`); `Option<T>` only maps SQL NULL to
 `None`, not an unknown string.
@@ -226,7 +288,7 @@ The text column doesn't change what input needs: a `#[laravel::input]` field of 
 **Cause:** the query builder compiles `is_in` to `in ($2, $3, …)`, one placeholder per value; Postgres (and sqlx) take
 at most 65 535 bound values per statement, and the query's other conditions count too. An empty list compiles to
 `0 = 1`, and `db::any([])` matches no rows, so an empty list never means "all".
-**Behaviour:** it fails closed: the error comes before the statement runs, so a `delete` removes nothing, not part of
+**Behavior:** it fails closed: the error comes before the statement runs, so a `delete` removes nothing, not part of
 the rows; no panic. Duplicate values count against the limit.
 **Rule:** a public function that passes a caller's list of any length into `is_in` names the limit in its `# Errors`
 (or works in chunks, and then no longer promises "one query"); remove duplicates before binding. Lists the size of a
@@ -237,7 +299,7 @@ page are far below it.
 - `#[laravel::input]` / `Validate` rejects `#[serde(flatten)]` (validation-macros, names.rs) — declare fields
   directly, or use a newtype.
 - `#[transform(lowercase)]` and friends run only through `Valid<T>`, `ValidRequest`, `request.parse()`, `json()`,
-  `Query<T>` — not through `serde_json::from_value` + `validate()` (e.g. in an MCP tool). Normalise in the action.
+  `Query<T>` — not through `serde_json::from_value` + `validate()` (e.g. in an MCP tool). Normalize in the action.
 - Deserialize a settings struct directly instead of copying it field by field into an input struct.
 - Framework convenience rules next to an app's own guarded check are a bypass (`current_password`, security §3.1).
 
@@ -256,11 +318,32 @@ what is unticked instead (`laravel-rust-inertia` §3.3). Logs record the effecti
 `None` of the request. Test every way (form, JSON, MCP): left out stays, `false`/`[]` changes, a wrong type is 422.
 In create inputs a default is fine when it is the safe one; say so in the doc line.
 
+### 4.2 A format rule may accept more shapes than the column holds (checked on 0.3.0)
+
+**Symptom:** saving a color `#aabbccdd` answers 500 (an MCP tool: "Something went wrong."); `#abc` is stored,
+although the model and the tool's schema promise `#rrggbb`.
+**Cause:** the built-in `hex_color` rule accepts `#` plus 3, 4, 6 or 8 hex digits, and ignores one trailing `\n`
+(as Laravel's does). A `string("color").length(7)` column then refuses the longest form with a database error, and
+the shorter ones pass the check but break the contract readers rely on.
+**Rule:** before using a built-in format rule, read what it accepts (`validation/text.rs` in laravel-rust-http) and
+match it to the column and to what the rest of the app promises. When the contract is narrower, say it exactly —
+`#[validate(required, regex(r"^#[0-9a-fA-F]{6}$"))]` or a rule of your own — and size the column for every form you
+accept. Test the longest and the shortest form the built-in rule would take, through every caller (form and MCP):
+both answer as invalid input, none as 500.
+
+A rule of your own that lets "anything else" through as text (a VAT number outside the countries it knows) still needs
+the printable-text rule next to it: a NUL byte reaches Postgres as a 500, a bidi override is stored. Put both on the
+field, and test a NUL and a bidi character through every caller.
+
 ## 5. Feature flags, modules, settings
 
-- **Runtime switches, not Cargo features:** turn modules on per installation with a feature flag stored in the
-  `features` table, switched by a super-admin page, console or MCP. Cargo features mean one build and deploy per
-  customer and N test combinations, for a few MB. All migrations always run, so switching on is instant.
+- **Cargo features decide what a build contains; feature flags decide what is on.** A Cargo feature is right for a
+  part whose absence saves something: a dependency with its own license (passkeys bring MPL-2.0 crates), binary
+  size, a driver (`redis`, `sqs`), a package's `ui` or `typescript`. Every feature then needs CI that builds without
+  it (`--no-default-features`) and with each one alone, and code behind `#[cfg(feature = "…")]`. What an
+  installation switches on or off (a module, a package) is a flag in the `features` table, set by an admin page,
+  console or MCP: one build for everyone, all migrations always run, switching is instant. An app may decide to have
+  no build features at all and switch everything by flag.
 - **A module's identity is an enum, its switch a typed flag.** Not `name: &str` plus
   `feature::find(&format!("module.{name}")).or_abort(500)` — a typo there is a 500 at runtime. Give each module its
   own `#[flag(name = "module.crm")]` (keep the stored name when refactoring, no migration needed) and reach it through
@@ -274,17 +357,32 @@ In create inputs a default is fine when it is the safe one; say so in the doc li
   check that aborts 404.
 - A flag without a stored value gets its default resolved and **stored** on first check; `feature::all()` does this
   for every registered flag at once, so never call it on guest requests (`laravel-rust-performance` §2.1). Decide
-  defaults deliberately. In tests a flag value is memoised for the whole test (`laravel-rust-testing` §2.2).
+  defaults deliberately. In tests a flag value is memoized for the whole test (`laravel-rust-testing` §2.2).
 
 ## 6. Mail, jobs and timeouts
 
 ### 6.1 Texts outside a request have no translator — and plurals follow CLDR
 
-Localisation comes from our crate `laravel-rust-localization` (started as a copy of `laravel-localization` 0.1.0,
+Localization comes from our crate `laravel-rust-localization` (started as a copy of `laravel-localization` 0.1.0,
 MIT). `laravel_rust_localization::Scope` is task-local and set only by the `DetectLocale` middleware. Console, jobs,
 scheduler and MCP get `Scope::current() == None`, and `trans()` returns the key (it can't reach the translator
 synchronously: built services resolve only asynchronously). Since 0.1.1 `locale()` outside a request is the app's
 `APP_LOCALE`, not always English.
+
+**`laravel::task::background` doesn't carry the scope either** (checked on laravel-rust 0.3.0,
+laravel-rust-localization 0.4.0). The work it starts keeps the application context (`url::to`, `resolve`), but `Scope`
+is a Tokio task-local of the request's task, and a spawned task starts without it: inside, `locale()` is `APP_LOCALE`
+and `trans()` speaks the installation's language, whatever the page spoke. Decide the language in the handler, before
+`background`, and move it in as a value (a `Locale`), never as the raw `Accept-Language` header. The request's language
+is the one its scope holds (the app's choice, such as a language switch); only without a scope, as in a package's
+route outside the app's `DetectLocale`, fall back to the browser's header, negotiated against the offered languages:
+
+```rust
+let asked = laravel_rust_localization::current_locale()
+    .or_else(|| request.header("accept-language").and_then(|header| negotiate(header, &offered)))
+    .unwrap_or(default);
+laravel::task::background(async move { send_sign_in_link(&email, asked).await })?;
+```
 
 **Since 0.1.1 the package has Laravel's `HasLocalePreference`:** implement `PrefersLocale` on the recipient and wrap
 the work in `in_locale_of(&user, async { … })`; the preference is matched like `Accept-Language` (`de-AT` finds `de`),
@@ -305,7 +403,7 @@ pub async fn in_language_of<F: IntoFuture>(user: &User, work: F) -> F::Output {
 ```
 Mails go out in the **recipient's** language, not the sender's.
 
-**Plural messages (0.2.0, built 05.12.2026, not yet published):** written as an object of CLDR forms plus exact
+**Plural messages (laravel-rust-localization since 0.2.0):** written as an object of CLDR forms plus exact
 numbers, `{"=0": "Keine Rollen", "one": ":count Rolle", "other": ":count Rollen"}`, chosen with
 `trans_choice(key, count, params)` / `Translator::choice` / `t_choice` in views; `Locale::plural_forms()` names the
 forms a language needs. Each language must give exactly its forms, checked at load (error names file, key, language,
@@ -346,6 +444,26 @@ it is a column of its own:
 - Tests: registration with an `en` browser stores `locale` NULL and `mail_locale` `en`, the mail goes out in English;
   choosing `de` later sends German; a browser language the app doesn't offer (`fr`) gives NULL and the default.
 
+**The request's language may choose a mail's language only when the mail is bound to that request's browser**
+(checked on laravel-rust 0.3.0, laravel-rust-authentication 0.8.1). For an account without a chosen language it is
+tempting to let every mail follow the current request. But a hook such as a package's `mail_locale` covers every mail,
+also those someone else sets off: an administrator's reset, or a stranger typing another person's address into
+"forgot password", whose browser would then pick the language of the owner's mail. Split it:
+- A mail whose link or code works only in the browser that asked for it (a sign-in link bound to that browser) speaks
+  to whoever asked: the chosen language, else the request's.
+- Every other mail (a reset link, which works in any browser; "this address already has an account"; notices about
+  the account) keeps the recipient's language, else the installation's.
+
+In a package this is an additive trait method with a default (a patch in 0.x, a minor after 1.0):
+`fn chosen_mail_locale(&self) -> Option<Locale> { Some(self.mail_locale()) }`, where `None` means "chose none". Only
+the browser-bound mail reads `chosen_mail_locale().unwrap_or(asked)`. `asked` is the request's language as §6.1 reads
+it: the scope's `current_locale()` first, else `laravel_rust_localization::negotiate(header, offered)` on
+`Accept-Language` (RFC 4647 lookup with q-values, the header cut at 2048 characters) against exactly the offered
+languages, never `starts_with("de")`, which ignores `q=0` and takes `dexter` for German. The mail goes out after the
+response, so decide it in the handler (§6.1). The answer stays the same, and as fast, for a known and an unknown
+address: measure both. Tests: an account without a language gets the sign-in link in the browser's language and the
+reset link in the installation's.
+
 ### 6.3 A library "timeout" is rarely a total timeout
 
 The framework ships no SMTP transport; apps add one (e.g. lettre) as a custom driver in `src/support/`. What we learnt:
@@ -355,7 +473,7 @@ The framework ships no SMTP transport; apps add one (e.g. lettre) as a custom dr
   mail reads the late reply and every answer is shifted.
 - Without a pool, lettre sends QUIT inside the same future: a hanging QUIT turns an accepted mail into a timeout, and
   the retry sends it twice.
-- `spawn_blocking` can't be cancelled: the job gives up, the thread keeps sending, the retry sends again. Socket
+- `spawn_blocking` can't be canceled: the job gives up, the thread keeps sending, the retry sends again. Socket
   timeouts bound each step, not the sum.
 - Everything after the point of no return (SMTP "250 queued", commit, payment) must be bounded short and fit inside
   the **worker's** limit (laravel-rust-queue default 60 s), or success is reported as failure and repeated.
@@ -368,6 +486,26 @@ part whose failure justifies a retry, and test the server side: does the connect
 Copied framework mail views (`resources/views/vendor/…`) must be diffed against each new framework version; the
 default layout is English (`lang="en"`, footer) until you translate it. The `log` mailer writes recipients and bodies
 into the log (`laravel-rust-security` §6).
+
+### 6.5 A job past its timeout is dropped mid-step: its clean-up never runs
+
+**Symptom:** a job that makes something in steps and removes it again when a step fails ("all of it or none of it")
+leaves half of it behind, and the next try says it exists already.
+**Cause:** the worker runs `handle` inside `tokio::time::timeout` (laravel-rust-queue `worker.rs`, 60 s unless the job
+or `queue:work --timeout` says otherwise). At the limit it drops the future at whatever `.await` it waits on. No error
+reaches `handle`, so the `match` that would undo never runs; child processes started with `kill_on_drop` die with it.
+A killed process (deploy, OOM, `kill -9`) stops it the same way.
+**Rule:**
+- Run the steps and their undo in a task of their own (`laravel::task::spawn`, then await the handle). A caller that
+  stops waiting no longer stops them halfway.
+- Give such a job an explicit limit sized for the slowest real run, `#[job(tries = 1, timeout = 30.minutes())]`.
+- A killed process still stops them. Keep the record in a state that says "half made", let a new try say so instead of
+  "exists already", and offer a clean-up that removes only what it can prove is its own (an owner check), under the
+  run's lock and deciding on what it read after taking it (`laravel-rust-security` §7.5).
+- Test both: `laravel::task::timeout(1.seconds(), create(..))` with a slow step, after which the work still ends
+  (made or undone); and `kill -9` of a test program mid-step, after which the clean-up removes the rest.
+
+(laravel-rust 0.3.0.)
 
 ## 7. Container types and packages
 
@@ -401,7 +539,7 @@ into the log (`laravel-rust-security` §6).
   sizes explicitly, run under a supervisor bound to 127.0.0.1 with TLS at the proxy, probe `/up` and `connections`.
   Split "dev only" in docs into core vs operations by reading the source before deciding.
 
-### 8.1 Console commands (checked on laravel-rust 0.2.0, building a "create the first admin" command)
+### 8.1 Console commands (checked on laravel-rust 0.2.0 and 0.3.0, building a "create the first admin" command)
 
 - **A command speaks the installation's language only inside a scope.** Without it `trans()` prints keys (§6.1).
   Wrap the body once in a helper that runs it in `Scope::new(translator.clone(), translator.default_locale().clone())`
@@ -426,8 +564,8 @@ into the log (`laravel-rust-security` §6).
   terminal, prints "Command cancelled." with exit 0 — deploy scripts need `migrate --force`.
 - **The audit actor: name the command yourself.** Call `act_as(&Actor::console("<command>"))` first in the command.
   laravel-rust-audit falls back to the framework's `host()`, but laravel-rust-console 0.2.0 sets it only for commands
-  with `with_ticks`; for any other command the entry says just "console", without the name (1.2.12 said otherwise, a
-  test matching `Actor::Console { .. }` hid it). Test the name:
+  with `with_ticks`; for any other command the entry says just "console", without the name (a test matching
+  `Actor::Console { .. }` hides it). Test the name:
   `matches!(&actor, Actor::Console { command: Some(c), .. } if c == "<command>")`.
 - **A language scope of your own needs the offered languages too.** `Scope::new(translator, locale)` alone has no
   `supported()`, so code that stores a language only when the installation offers it (a `mail_locale` checked
@@ -448,6 +586,53 @@ into the log (`laravel-rust-security` §6).
   there (`first=1`) that changes only words; what the link may do stays with the token alone. Test that each
   sender sets it and that the plain reset link doesn't.
 
+## 9. A form sent to an address without a route (checked on laravel-rust 0.3.0)
+
+**Symptom:** after the move to 0.3, a form posted (or a PUT/PATCH/DELETE sent) to an address that doesn't exist gets
+the framework's English 404 page, also for a visitor whose language is German. A page whose form points at an address
+removed in a release shows that HTML in Inertia's modal.
+**Cause:** since 0.3 the `fallback` route handles only GET and HEAD. Any other method without a matching route runs
+none of the `web` group's middleware (no session, no Inertia), and its 404 is rendered at the outermost boundary,
+after the global middleware, so outside the language scope `DetectLocale` sets (`t()` in a view there prints keys).
+**What looks right and isn't:**
+- `route.any("/{*path}", ..)` (the upgrade notes' suggestion) matches GET too, and the files in `public/` are served
+  only when **no** route matches: every asset becomes a 404.
+- `route.on([POST, PUT, PATCH, DELETE], "/{*path}", ..)` makes the path known, so a GET to an unknown address and to
+  every `public/` file answers 405.
+**Rule:** a global middleware, appended after `DetectLocale` so it runs inside the language scope, looks at the
+answer to every request that is not GET/HEAD and doesn't expect JSON (`expects_json()`, which also counts an XHR with
+`Accept: */*`; `wants_json()` doesn't). A 404 without a content type is one nothing has rendered yet: the address
+without a route, or a bare `StatusCode::NOT_FOUND` from a handler (such as a package's `RequireFeature(..).otherwise(
+StatusCode::NOT_FOUND)`), which may take the same page. A route's own error page comes rendered, with its content
+type, and passes through untouched.
+
+```rust
+#[middleware]
+pub async fn find_no_page_in_the_visitors_language(request: Request, next: Next) -> Response {
+    let sent = !matches!(*request.method(), Method::GET | Method::HEAD) && !request.expects_json();
+    let from_a_page = request.header("X-Inertia").is_some();
+    let response = next.run(request).await;
+
+    let nothing_rendered = response.status() == StatusCode::NOT_FOUND
+        && !response.headers().contains_key("content-type");
+    if !sent || !nothing_rendered {
+        return response;
+    }
+    if from_a_page {
+        // Only a referer of this application's own origin, else the start page: never away from the app.
+        return Redirect::back().status(303).into_response();
+    }
+
+    (StatusCode::NOT_FOUND, view("errors.404", ())).into_response()
+}
+```
+
+`Redirect::back()` always sets a `Location` (same-origin referer, else the session's previous URL, else `/`), so no
+"missing location" branch is needed. The framework also takes `errors/404` for its own HTML 404s, so word that view
+for every 404, not only the form. Tests: de and en (`<html lang>` and text), an Inertia visit with an own and a
+foreign referer, a route's own 404 for Inertia stays the Error page, JSON keeps `{"message":"Not Found"}`, and a
+`public/` file still loads.
+
 ## Review checklist
 
 - [ ] Reads like Laravel: domain names, short steps, framework forms, no single-use abstraction.
@@ -459,16 +644,26 @@ into the log (`laravel-rust-security` §6).
 - [ ] Data moved out of old tables: what can't move and every changed meaning counted in a log warning after the
       commit, special rows marked, sequences beyond every old id, a test with old data proving "not more, not less",
       and what holds only on Postgres said so.
+- [ ] A renamed table: indexes renamed, the id sequence renamed on Postgres, the primary key left to the framework;
+      a refusing migration names a way out, and a test follows that way on the old schema.
+      A guard before dropping copied data checks the copy migration ran, not that each old row has a copy.
 - [ ] No access decision rests on another trait's allowing default; a required method with an exhaustive `match`.
 - [ ] Rules across rows ("the last …") lock those rows `FOR UPDATE` in a fixed order before counting; a test records
       the lock with `db::listen` and goes red without it.
+- [ ] A lock whose filter lives in another table (`has`, `doesnt_have_where`) is followed by a fresh read of those
+      rows, and the decision rests on that read, not on the locking query's filter.
 - [ ] A row lock whose row may be deleted meanwhile checks the result (`.first().or_abort(404)`); load tests
       mix deletes in.
+- [ ] A count `FOR UPDATE` followed by an insert runs in `transaction_with_attempts`, not `db::transaction`: on
+      MySQL/MariaDB the first two rows for one key deadlock on the gap; what fails after the last attempt is retryable.
 - [ ] Enum columns only where removing a variant ships a data migration; otherwise text plus a lenient accessor.
 - [ ] Lists of any length passed to `is_in` by a public function: the 65 535-parameter limit named in `# Errors` or
       chunked, duplicates removed.
 - [ ] Forms send every shown box and list explicitly via `transform`, proven in Vitest (`laravel-rust-inertia` §3.3).
-- [ ] No `serde(flatten)` on inputs; normalisation in the action when not going through `Valid<T>`.
+- [ ] No `serde(flatten)` on inputs; normalization in the action when not going through `Valid<T>`.
+- [ ] Built-in format rules (`hex_color` and the like) matched to the column and the promised shape; the longest and
+      shortest accepted form tested through every caller, none answers 500.
+- [ ] A rule that lets unknown shapes through as text sits next to the printable-text rule; NUL and bidi tested.
 - [ ] Update inputs: left out = unchanged (`Option`/`Sometimes`), no `serde(default)` on bools, no `None` reinterpreted
       in the handler; logs show effective values.
 - [ ] Modules: enum identity, typed `#[flag]` per module, `Params<Enum>` for 404, disabled modules answer 404.
@@ -478,4 +673,10 @@ into the log (`laravel-rust-security` §6).
 - [ ] Texts that depend on a number are plural messages (CLDR forms), never two keys picked by `if count == 1`.
 - [ ] The browser's language is never stored as the person's choice; mail without a choice uses `mail_locale`
       (offered languages only), then the default.
+- [ ] Only a mail bound to the asking browser follows the request's language (the scope's `current_locale()`, else
+      `Accept-Language` negotiated against the offered ones); decided before `task::background`, moved in as a value.
 - [ ] Side effects in jobs bounded in total, nothing slow after the point of no return.
+- [ ] Jobs that undo on failure: steps and undo in a task of their own, an explicit timeout, a half-made state that
+      a new try names and a clean-up removes.
+- [ ] Since 0.3: a non-GET to an unknown address answers in the visitor's language (middleware, not a wildcard
+      route), `public/` still served, Inertia visits go back, JSON keeps its 404.

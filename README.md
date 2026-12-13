@@ -35,12 +35,12 @@ installing. These are plain Markdown, no scripts.
 | Skill | Use when |
 |---|---|
 | [`laravel-rust-session-start`](skills/laravel-rust/laravel-rust-session-start/SKILL.md) | **First, in every new session:** how a session runs — plan, definition of done, gates, E2E, review, releasing. Points to the others. |
-| [`laravel-rust-project-setup`](skills/laravel-rust/laravel-rust-project-setup/SKILL.md) | Creating an app or package, upgrading laravel-rust, changing CI, adding a dependency, or local gates green but CI red. |
-| [`laravel-rust-backend`](skills/laravel-rust/laravel-rust-backend/SKILL.md) | Handlers, actions, models, migrations, input, feature flags, localisation, mail, jobs, console. |
-| [`laravel-rust-security`](skills/laravel-rust/laravel-rust-security/SKILL.md) | Login, registration, reset, 2FA, rate limits, access gates, account-changing admin/API tools, logging. |
-| [`laravel-rust-performance`](skills/laravel-rust/laravel-rust-performance/SKILL.md) | New or changed pages, shared props, caches and rate limits; reporting query counts, times, bundle sizes. |
+| [`laravel-rust-project-setup`](skills/laravel-rust/laravel-rust-project-setup/SKILL.md) | Creating an app or package, upgrading laravel-rust, changing CI or the app's license, adding a dependency, or local gates green but CI red. |
+| [`laravel-rust-backend`](skills/laravel-rust/laravel-rust-backend/SKILL.md) | Handlers, actions, models, migrations, input, feature flags, localization, mail, jobs, console, fallback routes. |
+| [`laravel-rust-security`](skills/laravel-rust/laravel-rust-security/SKILL.md) | Login, registration, reset, 2FA, rate limits, access gates, API tokens and OAuth grants, account-changing admin/API tools, tenant databases and roles, response headers/CSP, logging. |
+| [`laravel-rust-performance`](skills/laravel-rust/laravel-rust-performance/SKILL.md) | New or changed pages, shared props, layouts, caches and rate limits, set/pivot saves, hashed secrets; reporting query counts, indexes, times, bundle sizes. |
 | [`laravel-rust-testing`](skills/laravel-rust/laravel-rust-testing/SKILL.md) | Writing or reviewing Rust and frontend tests, deciding whether a check proves anything, E2E evidence. |
-| [`laravel-rust-inertia`](skills/laravel-rust/laravel-rust-inertia/SKILL.md) | Pages, forms, toasts, shared props, layouts, shadcn/Tailwind and the frontend build. |
+| [`laravel-rust-inertia`](skills/laravel-rust/laravel-rust-inertia/SKILL.md) | Pages, forms, toasts, shared props, layouts, lazy parts and error boundaries, typed page props, shadcn/Tailwind and the frontend build. |
 | [`laravel-rust-packages`](skills/laravel-rust/laravel-rust-packages/SKILL.md) | Building, splitting out, reviewing or documenting a Laravel Rust package (core, optional Inertia UI, one feature flag). |
 
 Each skill only adds what the framework's own skills don't say, and names where they are wrong for us (for example
@@ -57,7 +57,7 @@ When the framework changes, re-check the rule and bump that version instead of g
 ## Layout
 
 ```
-skills/<skill-name>/SKILL.md   # frontmatter: name, description
+skills/<family>/<skill>/SKILL.md   # frontmatter: name, description
 ```
 
 Same layout as [apollographql/skills](https://github.com/apollographql/skills), so `npx skills add <repo>@<skill-name>`

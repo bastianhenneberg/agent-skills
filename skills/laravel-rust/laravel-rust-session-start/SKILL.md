@@ -5,7 +5,7 @@ description: How a working session on a Laravel for Rust app or package runs, fr
 
 # Laravel Rust: starting a session
 
-Checked against **laravel-rust 0.2.0**. This skill is the *way of working*. The knowledge lives in the other skills;
+Checked against **laravel-rust 0.3.0**. This skill is the *way of working*. The knowledge lives in the other skills;
 each step below says which one to open. Read this once at the start of a session, then work through it.
 
 ## 0. Load the right skills
@@ -43,7 +43,7 @@ Every plan answers, in writing, before code:
    for a PHP weakness). An old app you port from is reference only; say what you improved.
 3. **Standards with sources** (RFC, OWASP ASVS, NIST, W3C, the spec of the protocol) and how established crates solve
    it. When a crate deviates from the standard, the standard wins.
-4. **Every new dependency justified:** licence, last release and maintainers, how widely used, why the framework
+4. **Every new dependency justified:** license, last release and maintainers, how widely used, why the framework
    doesn't cover it. Established and maintained, yes; days-old ports, read as a template only.
 5. **Query budget per page or endpoint** you will add or change, and the indexes the migration brings.
 6. **Tests you will write**, per endpoint (§4).
@@ -148,6 +148,11 @@ Published crates have users; crates.io can yank, never take back. The full proce
 
 - **Semver strictly.** In 0.x an additive change (a new function, a new variant at the end of a `#[non_exhaustive]`
   enum, an optional new prop) is a patch; a break is a new minor, named in the CHANGELOG with what an app must do.
+  **The semver rule** (the same words in `laravel-rust-packages`, "Versions and changelog"): additive is a patch;
+  whatever an app could rely on breaks only in a new minor, including accepting less than before (a refused input, a
+  stricter limit, a program that no longer starts). Only a security fix may ship such a break as a patch, with an
+  Upgrading note in the CHANGELOG. A crate that registers through `inventory` releases a minor only together with
+  every package that depends on it.
 - **Breaks the compiler doesn't see are still breaks:** a program that no longer starts or refuses what it accepted
   before, a renamed page prop, translation key or error text an app translates, a required new field in an exported
   TypeScript type, a public framework type moving to a new framework minor.

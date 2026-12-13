@@ -1,11 +1,11 @@
 ---
 name: laravel-rust-inertia
-description: Inertia v3 + React + Tailwind 4 + shadcn traps in Laravel for Rust apps that the starter's inertia-frontend skill doesn't cover — toasts via flash and middleware order, success vs navigate events, page props shadowing shared props, prefetch and server side effects, useForm keeping secrets as defaults, unticked boxes and empty lists that send nothing, props in browser history, 409 with X-Inertia-Redirect, a record deleted while its page is open, Referrer-Policy surviving Inertia visits, the pages/ glob bundling tests, props! shorthand, pagination, breadcrumbs, Radix dialogs and measuring libraries, date fields in the app's language, focus lost to inert, shadcn presets, Tailwind source(), vite-plus and its pinned Vite core, page-prop TypeScript generated with ts-rs (serde attributes it ignores, Timestamp, name collisions). Use when building or reviewing pages, forms, toasts, shared props, layouts, date filters, typed page props, or frontend build setup and updates.
+description: Inertia v3 + React + Tailwind 4 + shadcn traps in Laravel for Rust apps that the starter's inertia-frontend skill doesn't cover — toasts via flash and middleware order, success vs navigate events, page props shadowing shared props, prefetch and server side effects, useForm keeping secrets as defaults, unticked boxes and empty lists that send nothing, props in browser history, 409 with X-Inertia-Redirect, a record deleted while its page is open, Referrer-Policy surviving Inertia visits, the pages/ glob bundling tests, props! shorthand, pagination, breadcrumbs, Radix dialogs and measuring libraries, a lazily loaded part whose chunk failed (retry needs a page reload), date fields in the app's language, focus lost to inert, focus rings that tailwind-merge, border-0 or opacity-0 hide, shadcn presets, Tailwind source(), vite-plus and its pinned Vite core, page-prop TypeScript generated with ts-rs (serde attributes it ignores, Timestamp via wayfinder's #[typescript], name collisions). Use when building or reviewing pages, forms, toasts, shared props, layouts, lazy parts and error boundaries, date filters, typed page props, or frontend build setup and updates.
 ---
 
 # Laravel Rust: Inertia frontend traps
 
-Checked against **laravel-rust 0.2.0** (inertia-laravel-rust 0.1.2), Inertia 3.x, React 19, Tailwind 4, shadcn. Base:
+Checked against **laravel-rust 0.3.0** (inertia-laravel-rust 0.1.2), Inertia 3.x, React 19, Tailwind 4, shadcn. Base:
 the framework skill `inertia-frontend` and `<docs>/inertia.md`.
 
 ## 1. Toasts: every change answers with one
@@ -15,10 +15,10 @@ validation errors stay on the field in addition.
 
 ### 1.1 Flash only where Inertia's middleware has run
 
-**Symptom:** `inertia::flash` in middleware that runs before `HandleInertiaRequests`, in a 419 handler, or inside
+**Symptom:** `inertia::flash` in middleware that runs before `HandleInertiaRequests`, in a CSRF (`TokenMismatch`) handler, or inside
 `HandleInertiaRequests::share` → 500 "routes without Inertia's middleware".
 **Rule:** flash in the handler (or middleware placed **after** `inertia::middleware(..)`). For redirects answered
-before it (CSRF 419, early guards) the docs' way is `Redirect::with(..)` plus a shared prop (`status`, see
+before it (a CSRF refusal, early guards) the docs' way is `Redirect::with(..)` plus a shared prop (`status`, see
 `inertia.md#expired-pages`).
 
 ```rust
@@ -31,24 +31,33 @@ The session key Inertia uses for flash (`"inertia.flash_data"`, `inertia::sessio
 framework update can rename it silently. If you need it (e.g. so the early-redirect toast is not a prop that "Back"
 replays), keep it in one constant with a comment and one test helper, and have a test that fails when the key changes.
 
-### 1.2 Mount the toaster once, react to `flash`
+### 1.2 Mount the toaster once, toast on Inertia's `flash` event — not on every new `flash` object
 
-`toast()` before `<Toaster>` is mounted is lost, and `router.on('flash')` fires on first load before mount. Robust:
-a persistent root layout that renders `<Toaster>` and shows `flash.toast` in an effect — each visit brings a new
-`flash` object, "Back" brings none.
+`toast()` before `<Toaster>` is mounted is lost: render `<Toaster>` in a persistent root layout.
+**Symptom:** on a page with deferred props a toast shows twice (three times with two deferred groups).
+**Cause:** the deferred props come in a second request, and Inertia copies the page's flash into its response as a
+**new object**. An effect keyed on `usePage().flash` fires again. Inertia's own `flash` event leaves deferred-prop
+requests out (checked in `@inertiajs/core` 3.11: `isDeferredPropsRequest()`); history visits carry an empty flash.
+**Rule:** show the first page's flash on mount, later ones from the `flash` event; the first page's event hands over
+the same object and changes nothing.
 
 ```tsx
 export default function FeedbackLayout({ children }: { children: ReactNode }) {
     const { flash } = usePage();
+    const [arrived, setArrived] = useState(flash);
     const { t } = useTranslation();
+    useEffect(() => router.on('flash', (event) => setArrived(event.detail.flash)), []); // returns the unsubscribe
     useEffect(() => {
-        if (flash.toast) toast[flash.toast.type](t(flash.toast.message, flash.toast.replace));
-    }, [flash]);
+        if (arrived.toast) toast[arrived.toast.type](t(arrived.toast.message, arrived.toast.replace));
+    }, [arrived]);
     return (<>{children}<Toaster containerAriaLabel={t('app.notifications')} /></>);
 }
 ```
-Send a translation key, translate on the page it arrives on — then "language saved" already speaks the new language.
-In tests assert the toast on the **followed** page (`laravel-rust-testing` §2.4).
+The event fires after the new page is rendered, so the key is translated on the page it arrives on — "language saved"
+already speaks the new language. Two saves in a row bring two objects, so the same message toasts twice, as it should.
+Vitest: dispatch `inertia:flash` on `document`; assert one toast for first page + its event, one for a rerender with a
+copied flash (deferred), two for two events; a counter-proof with the old `[flash]` effect goes red. In tests assert
+the toast on the **followed** page (`laravel-rust-testing` §2.4).
 
 ### 1.3 A record deleted while its page is open: back to the list, not a 404
 
@@ -88,8 +97,10 @@ router.on('success', (event) => apply(event.detail.page.props));
 ### 2.2 A page prop with a shared prop's name shadows it — also in the root view
 
 A page's own `theme` (object) replaced the shared `theme` (string); the root view read `page.props.theme` and rendered
-`data-theme="[object Object]"`. Shared props the root view reads are reserved names; test them on every page that has
-own props (`assert_see_html(r#"data-theme="…""#)`).
+`data-theme="[object Object]"`. Since laravel-rust-wayfinder 0.3.3, `wayfinder:generate` and `--check` stop at a page
+prop named like a field of the `SharedProps` struct or `errors`. Props a middleware shares next to that struct (the
+localization package's) aren't checked: where the root view reads one, test it on every page that has own props
+(`assert_see_html(r#"data-theme="…""#)`).
 
 ### 2.3 Prefetch and server side effects don't mix
 
@@ -215,12 +226,14 @@ tie-breaker.
 
 - **Everything under `resources/js/pages/` becomes a page chunk** — `*.test.tsx`, helpers, stories included.
   Keep tests in `resources/js/tests/`.
-- Package pages are found by Inertia only under the app's `pages/`; re-export them with one-line files, and add an
-  `@source` line for the package to `app.css` (see `laravel-rust-packages`).
+- Package pages come in through `laravel <pkg>:ui`, which writes them into `resources/js/pages/vendor/<pkg>` and
+  their parts into `resources/js/vendor/<pkg>`. Check them in and don't edit them; Tailwind finds them without an
+  `@source` line, and the app's `assert_ui_current` test turns red after `cargo update` until the command ran (see
+  `laravel-rust-packages` §1).
 - **Tailwind 4 scans everything not git-ignored**, test files included — a test titled "grow" adds `.grow` to the
   shipped CSS. Pin sources: `@import 'tailwindcss' source('.');` (or `source(none)` + `@source …`). Check by
   moving `tests/` away, building, and diffing the CSS.
-- Pre-built JS shipped in a crate or repo needs a licence file of the bundled packages: Vite 8/Rolldown drops
+- Pre-built JS shipped in a crate or repo needs a license file of the bundled packages: Vite 8/Rolldown drops
   `@license` comments when minifying.
 - Keep pages small: heavy widgets (`input-otp`, croppers, calendars) in their own lazily loaded chunk; report bundle
   sizes from `npm run build` for each changed page — also for shared chunks (`filters-*.js`) every table page loads.
@@ -245,19 +258,19 @@ close animation, so a callback ref isn't called again on reopen. Keep the elemen
 ```tsx
 const [content, setContent] = useState<HTMLDivElement | null>(null);
 <DialogContent ref={setContent}>…</DialogContent>
-useEffect(() => { if (!content) return; let cancelled = false; /* wait for content.getAnimations() */ return () => { cancelled = true; }; }, [file, content]);
+useEffect(() => { if (!content) return; let canceled = false; /* wait for content.getAnimations() */ return () => { canceled = true; }; }, [file, content]);
 ```
 Test three cases: first open, reopen during the close animation, close during the open animation.
 
 ### 6.2 shadcn specifics
 
-- Use shadcn components and theme tokens only; no hand-rolled colours or radii, no page-level `max-w-*`.
+- Use shadcn components and theme tokens only; no hand-rolled colors or radii, no page-level `max-w-*`.
 - `FieldLabel` brings `w-fit` and its own selected-option marker; for radio rows in a list use plain `Label`, and use
   shadcn `RadioGroup` instead of building one.
 - `shadcn apply <preset>` writes into `:root`/`.dark` of the main CSS and installs fonts via npm (fails on local
   workspace packages). Run it in a throwaway copy (package.json without local workspace packages, copy
   `vite.config.ts`), then move the blocks under `[data-theme='x']` / `.dark[data-theme='x']`; font variables into the
-  theme, not `@theme inline`. `npx shadcn preset decode <code> --json` shows base colour, font and radius.
+  theme, not `@theme inline`. `npx shadcn preset decode <code> --json` shows base color, font and radius.
 - `npx shadcn add calendar` asks to overwrite `button.tsx`; answer no (`yes n | npx shadcn add …`) and check the
   diff — `--yes` does not answer that question.
 
@@ -270,9 +283,57 @@ use it if still `isConnected`), else to the panel's trigger button. Radix compon
 hand-built ones need it. Vitest: focus a field, open by shortcut, Escape → `document.activeElement` is the field; with
 nothing focused → the trigger.
 
+### 6.4 Focus indicators: check the merged classes, not the source line
+
+WCAG 2.2 SC 1.4.11 wants 3:1 for a focus indicator against what is next to it, and SC 2.4.7 wants one at all.
+shadcn's rhea style draws many focus rings half transparent (`ring-ring/50`, `ring-ring/30`): on a light page that
+is about 1.5:1, below 3:1 whatever the token is. Three traps where the source looks fine and the screen doesn't
+(checked with shadcn rhea, Tailwind 4, `tailwind-merge` 3):
+
+- **A component inside another brings its own focus ring.** The calendar day is a `Button`; its
+  `focus-visible:ring-ring/30` also applies on keyboard focus and is the ring you see, whatever the calendar sets
+  with `group-data-[focused=true]/day:ring-ring`. Swapping the calendar's ring changed nothing on screen (measured
+  1.54 before and after). Set the same variant the inner component uses (`focus-visible:ring-ring`), so `cn()`
+  (tailwind-merge) drops the inner one.
+- **`border-0` cancels a solid `border-ring`.** A translucent ring is fine next to a solid border in `--ring`, but
+  only if the element has a border width. `border-0` or `border-none` (or tailwind-merge dropping the base `border`
+  because a caller passed `border-0`) leaves `focus-visible:border-ring` without effect.
+- **An `opacity-0` native control never shows its focus.** react-day-picker's month and year dropdowns are native
+  `<select>`s laid invisibly over their label; their outline is invisible too. Draw it on the wrapper:
+  `dropdown_root: 'relative … has-focus-visible:ring-[3px] has-focus-visible:ring-ring'`.
+
+Test it where it is composed: a line scan of the sources (translucent `ring-ring/NN` without a solid `border-ring`
+under the same variants and no `border-0`) catches the plain cases; for composed ones assert on
+`cn(buttonVariants({ variant }))` for every variant and on the rendered element's `className` (calendar day, each
+dropdown wrapper). In the browser, compare the same pixels with keyboard focus and without (`:focus-visible` must be
+true); 0 changed pixels means no indicator. A field that already has a visible border may change less than 3:1 between
+the two states; SC 1.4.11 compares the indicator with its surroundings, the before/after 3:1 is SC 2.4.13 (AAA).
+
+### 6.5 A lazily loaded part whose chunk failed: "try again" must reload the page
+
+**Symptom:** a part of a page loaded with `React.lazy(() => import(..))` (a feature's section, a heavy widget) fails
+offline or after a deploy replaced its chunk; an error boundary shows a notice with "Try again". The button drops the
+cached `lazy()` and renders anew — and the same `TypeError: Failed to fetch dynamically imported module` comes back at
+once, with **no new request** for the chunk. Vitest stays green, because its mocked import is called again.
+**Cause:** browsers keep the result of a module import, a failed one included, for the life of the document
+(checked in Chromium, Firefox and WebKit). A new `import()` of the same URL never asks the server again. Inertia's
+`router.reload()` doesn't help either: it fetches props by XHR, not the chunk.
+**Rule:**
+- Wrap such a part in an error boundary (a class component with `getDerivedStateFromError`), so the page stays and
+  the part shows a translated notice instead of taking the page down.
+- "Try again" calls `window.location.reload()`. Vitest: `vi.spyOn(window.location, 'reload')` and assert one call;
+  counter-proof without it goes red.
+- Prove it in real browsers, not only Vitest: make the server answer 404 for the chunk (move the built file away),
+  load the page, put the file back, click; expect a new request with 200 and the part shown. A counter-proof with the
+  old retry must keep the notice.
+- Don't prove it with Playwright's `route.abort` in **WebKit**: WebKit keeps the aborted load across the reload and
+  never asks again, while a real 404 from the server reloads fine. Chromium and Firefox behave the same both ways.
+- agent-browser and other browsers with a warm cache serve the chunk from memory (`transferSize` 0) and route
+  blocks never apply: test with a fresh profile.
+
 ## 7. Page-prop types generated from Rust (ts-rs)
 
-Checked with **ts-rs 12.0** (feature `serde-compat`) and laravel-rust 0.2.0. Applies to any generator built on ts-rs,
+Checked with **ts-rs 12.0.1** (feature `serde-compat`), laravel-rust 0.3.0 and laravel-rust-wayfinder 0.3.5. Applies to any generator built on ts-rs,
 such as typed page props from one struct per page.
 
 ### 7.1 ts-rs ignores some serde attributes — and the TypeScript is then silently wrong
@@ -295,10 +356,35 @@ Followed correctly: `rename`, `rename_all`, `rename_all_fields`, `skip`, `flatte
 `skip_serializing_if` either `#[serde(default, skip_serializing_if = "..")]`, `#[ts(optional)]`, or
 `#[ts(optional_fields)]` on the struct. Review every `serde(...)` on a prop type with this table.
 
-### 7.2 `Timestamp` and `Decimal`: `#[ts(as = ..)]`, not `#[ts(type = ..)]`
+### 7.2 `Timestamp` and `Decimal`: `#[laravel_rust_wayfinder::typescript]` writes them
 
 `laravel::time::Timestamp` (jiff 1) and `laravel::numeric::Decimal` have no `TS`; ts-rs's `jiff-impl` is for jiff 0.2,
-so don't enable it. Both serialize as text.
+so don't enable it. Both serialize as text. From **laravel-rust-wayfinder 0.3.1** on, a prop type of your own takes
+`#[laravel_rust_wayfinder::typescript]` in place of `#[derive(TS)]`, and the attribute writes `#[ts(as = "String")]`
+on every such field for you, inside `Option`, `Vec` and maps too:
+
+```rust
+#[laravel_rust_wayfinder::typescript]
+#[derive(Serialize)]
+struct ListedNote {
+    title: String,
+    updated_at: Timestamp,           // updated_at: string
+    archived_at: Option<Timestamp>,  // archived_at: string | null
+}
+```
+- The attribute knows the types **by name** and has the compiler confirm each one: an own type named `Timestamp` or
+  `Decimal` is a compile error until you describe it with `#[ts(as = "..")]`.
+- **An alias hides the name** (`type When = Timestamp`): the field stays ts-rs's and fails to compile as before. Name
+  the type itself, or mark the field.
+- A field that already says how it is written (`#[ts(as)]`, `#[ts(type)]`, `#[serde(with)]`,
+  `#[serde(serialize_with)]`) is left alone: a timestamp sent as seconds stays yours to type.
+- `laravel::str::Uuid` is `string` everywhere, with or without the attribute.
+- Directly on a `#[derive(Page)]` struct a `Timestamp` field doesn't work (the page takes no `#[ts(..)]`): put it in
+  such a type.
+- Moving an app over changes nothing in `pages.ts` (checked in a real app: `wayfinder:generate` reported it unchanged).
+  Fields with `#[ts(as)]` that are no timestamp (a stored locale, a list of lifetimes) keep theirs.
+
+Before 0.3.1, or for a type that still derives `TS` by hand, keep `#[ts(as = ..)]`, never `#[ts(type = ..)]`:
 
 ```rust
 #[derive(Serialize, TS)]
@@ -308,12 +394,12 @@ struct TwoFactor {
 }
 ```
 `#[ts(type = "string")]` on an `Option<Timestamp>` writes `string` — silently wrong, the JSON sends `null`.
-`i64`/`u64` need `Config::with_large_int("number")`, or ts-rs writes `bigint`.
+`i64`/`u64` need `Config::with_large_int("number")`, or ts-rs writes `bigint` (wayfinder writes `number` itself).
 
 ### 7.3 Names the generator writes itself collide with yours
 
 A generated file that also declares fixed helpers (a component → props map, `PageProps`, `SharedData`) clashes with
-the app's own types of the same name — this app has `Pages` for pagination in every list. `tsc` then reports
+the app's own types of the same name, such as an app's own `Pages` type for pagination. `tsc` then reports
 `Duplicate identifier`. A generator must reserve its own names and stop before writing; when you review one, test it
 against a real app, not only fixtures.
 
@@ -337,7 +423,7 @@ before and after with `jq -S 'del(.version)'`.
 
 ## Review checklist
 
-- [ ] Every changing action flashes a translated toast; asserted on the followed page.
+- [ ] Every changing action flashes a translated toast; asserted on the followed page; shown from the `flash` event, so deferred props don't repeat it.
 - [ ] No `inertia::flash` before Inertia's middleware; raw flash key only as a documented deviation with one helper.
 - [ ] A record deleted meanwhile leads Inertia requests back to its list with a toast; plain GET stays 404.
 - [ ] DOM state from props updates on `navigate` **and** `success`.
@@ -348,9 +434,11 @@ before and after with `jq -S 'del(.version)'`.
 - [ ] Forms send every shown box and checkbox list explicitly (`false`, `[]`); hidden boxes not at all.
 - [ ] No native date inputs; calendar months, weekdays and labels in the app's language; calendar lazily loaded.
 - [ ] Hand-built panels give focus back on Escape.
+- [ ] Focus rings solid in --ring, or next to a solid border that has a width; composed components (Button in a calendar, `opacity-0` selects) checked with merged classes and by pixels.
+- [ ] Lazily loaded parts sit in an error boundary; "try again" reloads the page; proven in real browsers with a server 404.
 - [ ] Out-of-range pages 404; page navigation translated.
 - [ ] No tests under `pages/`; Tailwind sources pinned; bundle sizes reported.
 - [ ] `vite-plus` raised together with its `vite-plus-core` alias (dependency and override); initial load compared.
-- [ ] Prop types with ts-rs: no serde attribute from the §7.1 table without its `#[ts(..)]` twin; timestamps via `#[ts(as = ..)]`.
+- [ ] Prop types with ts-rs: no serde attribute from the §7.1 table without its `#[ts(..)]` twin; own prop types with `#[laravel_rust_wayfinder::typescript]` (wayfinder ≥ 0.3.1) instead of a hand-written `#[ts(as = "String")]` per timestamp; no alias in front of `Timestamp`/`Decimal`.
 - [ ] Generated prop types checked against real responses pasted as `satisfies` literals (§7.4), per permission level.
 - [ ] Code readable for people: domain names, short steps, framework forms, comments only for the why.
