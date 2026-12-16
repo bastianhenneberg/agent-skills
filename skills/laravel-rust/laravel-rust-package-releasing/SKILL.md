@@ -26,6 +26,9 @@ maintainer's yes, and is listed in §3.
   the files that do use them. Keep `tests/common/mod.rs` to what every file uses; put a helper for a few files (a
   second kind of holder) in `tests/common/<name>.rs` and include it there with
   `#[path = "common/<name>.rs"] mod <name>;`.
+  The same holds for a feature: a helper only the tests behind `#[cfg(feature = "mcp")]` use (a test app, a counter)
+  is dead code in the Core alone job's `clippy --no-default-features` while every other job is green. Put it inside
+  the `#[cfg(feature = …)]` module of the helpers, with its imports (laravel-rust 0.3.0).
 - **Per-request memory in tests:** values the package remembers for the request (a holder's permissions, settings)
   stay remembered inside one `#[laravel::test]` after a command or request changed them. Assert on the database
   (`user.roles()`), or read once per test, instead of reading the remembered value twice.
@@ -54,6 +57,26 @@ maintainer's yes, and is listed in §3.
   a JSON fixture, rewritten with the package's bless variable like its other fixtures; a Vitest test makes the same
   calls with the package's code and compares. Hand-picked examples missed two differences that 400 compared calls
   found, and the fixture turns red when a framework update changes the rule.
+
+**Writing MCP tools under concurrency** (the rules — early locks, retries since mcp-access 0.10, stale errors —
+are packages §2):
+
+- *Test:* the suite runs inside a test transaction and can't see this. Prove it with a probe on a real database
+  without `refresh_database` (PG, MySQL, MariaDB, SQLite), two `tools/call` requests joined, each with its own token
+  (mcp-access limits calls per token), and a counter-proof on the code before the fix. Keep the probe in the
+  repository as an `#[ignore]`d test with a script that starts the four databases.
+  - *Symptom:* the counter-proof without SQLite's first lock still passes. *Cause:* the test account's `may()` reads
+    nothing from the database, so nothing reads before the package function's own lock. *Rule:* on every driver the
+    probe signs in with an account whose rights are read from the database each time, as an application with roles
+    does. On MySQL the probe asserts an invariant (distinct positions, every change counted), since nothing fails there.
+  - Pin the order in the normal suite too: record the statements with `db::listen` and assert that between `begin` and
+    the first read of the rights only the record locks come, as many as the arguments name.
+  - The ignored probes run in every CI run on every driver, each on a database of its own; the guard requires the
+    probe's variable to name exactly the URL in `DATABASE_URL`. Give MariaDB a `mariadb://` URL, or the driver treats
+    it as MySQL.
+  - *Symptom:* `cargo test -- --include-ignored` empties the developer's own database. *Cause:* without
+    `refresh_database` the test runs on the database `DATABASE_URL` names, not on a copy, and starts with
+    `migrate:fresh`. *Rule:* the test asserts an environment variable only its script sets, before anything else.
 
 ## 2. Versions, semver and the release of a package with its app
 

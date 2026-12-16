@@ -284,6 +284,13 @@ after three attempts answers `mcp-access.conflict`, and every attempt costs wait
   back with the attempt. *Rule:* sort every side effect of a writing tool into one of these three; the package's
   Upgrading names every writing tool with the events it dispatches, and a limit kept in the cache is documented or
   counted after the commit.
+- *Since mcp-access 0.10 a tool's refusal tells the client its reason:* a `403` whose error carries a message (the
+  package's own `Refused`, `CHANNEL_STAYS_ARCHIVED`, …) reaches the client with that message, as the route shows it;
+  only a refusal without one (`or_abort(403)`) still reads "You may not do that." *Symptom after the raise:* the
+  package's MCP tests that expected the generic `[mcp-access.forbidden]` text fail with the package's message.
+  *Rule:* expect the message the route answers with (the same constant), which also proves the rights check came
+  first; say it in the README's tool section and in the CHANGELOG (laravel-rust 0.3.0, mcp-access 0.10.0). The side
+  effects sorted as above are proven by a forced rollback: `laravel-rust-testing` §1.
 - *Symptom:* a conflict the package function reports as its stale error (e.g. a record that moved or is held) reaches
   the MCP client as "Something went wrong", and the tool log records `failed` (with an error report), while the
   route answers it as `422` on the version field. It shows only under concurrency, and only when the tool's early
@@ -293,22 +300,8 @@ after three attempts answers `mcp-access.conflict`, and every attempt costs wait
   answer to someone who may not act), then answer it exactly as the function's own conflict (`InvalidInput` under the
   same field, log entry `invalid`). Prove it over the real endpoint and read the log table: no `failed` row, and a
   counter-proof on the code before the fix that shows one. Checked against laravel-rust 0.3.0, mcp-access 0.9.1.
-- *Test:* the suite runs inside a test transaction and can't see this. Prove it with a probe on a real database
-  without `refresh_database` (PG, MySQL, MariaDB, SQLite), two `tools/call` requests joined, each with its own token
-  (mcp-access limits calls per token), and a counter-proof on the code before the fix. Keep the probe in the
-  repository as an `#[ignore]`d test with a script that starts the four databases.
-  - *Symptom:* the counter-proof without SQLite's first lock still passes. *Cause:* the test account's `may()` reads
-    nothing from the database, so nothing reads before the package function's own lock. *Rule:* on every driver the
-    probe signs in with an account whose rights are read from the database each time, as an application with roles
-    does. On MySQL the probe asserts an invariant (distinct positions, every change counted), since nothing fails there.
-  - Pin the order in the normal suite too: record the statements with `db::listen` and assert that between `begin` and
-    the first read of the rights only the record locks come, as many as the arguments name.
-  - The ignored probes run in every CI run on every driver, each on a database of its own; the guard requires the
-    probe's variable to name exactly the URL in `DATABASE_URL`. Give MariaDB a `mariadb://` URL, or the driver treats
-    it as MySQL.
-  - *Symptom:* `cargo test -- --include-ignored` empties the developer's own database. *Cause:* without
-    `refresh_database` the test runs on the database `DATABASE_URL` names, not on a copy, and starts with
-    `migrate:fresh`. *Rule:* the test asserts an environment variable only its script sets, before anything else.
+- *Test:* the suite runs inside a test transaction and can't see this. The probes on every driver, the order pinned
+  with `db::listen` and the ignored probes in CI: `laravel-rust-package-releasing` §1.
 
 A command that needs the app's user type (e.g. issuing a token to user 7) gets it through a fn pointer the provider
 registers, `app.instance(IssueToUser(issue_to_user::<U>))`, so commands stay non-generic (same trick as §9).

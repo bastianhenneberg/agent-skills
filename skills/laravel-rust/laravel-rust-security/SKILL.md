@@ -786,6 +786,13 @@ and names what a client with that token doesn't see on top of `hidden_in_audit`,
 themselves; from 0.10.1 whole kinds go into `hidden_kinds_through` (`Kind::of::<Model>()`) instead of a list of
 record ids. Answer `hidden_through` from the token's narrowing, not `Ok(Vec::new())` by habit, and keep the
 `current_token()` rule for every other package hook that gets only the account.
+**Kinds without an area stay visible to every token.** `hidden_kinds_through` hides only the kinds you list, so a
+kind missing from your map is read by a token that reaches nothing but the audit log. That includes kinds no model
+writes any more: entries of a removed module or from before a rename keep the kind they were written with
+(`Kind::named("note")`, `Kind::named("organization")`). List them too; a leftover whose area is gone maps to no area
+and is hidden from every token. Find them in the history (old subjects, the log's translated kind names, drop and
+rename migrations), not only in today's models, and probe with a token that reaches only the audit log: it should
+read entries about people and nothing else (laravel-rust-audit 0.10.1).
 
 ### 7.7 Answers to a change can show the record to someone who may not read it
 

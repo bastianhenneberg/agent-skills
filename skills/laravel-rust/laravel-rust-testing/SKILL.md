@@ -15,6 +15,17 @@ The most common failure in our reviews was not a bug in code but a test that sta
 - **Counter-proof every protection:** remove the guard (throttle, policy, filter, limit) for a moment and watch the
   test go red. Back up the file first (`cp`), restore by copy — never `git checkout <file>` on a tree with other
   uncommitted work.
+- **"It waits for the commit" is proven by a rollback after the side effect was set up.** A writing MCP tool runs in
+  one transaction with its log entry and, since mcp-access 0.10, may run again; the claim that its broadcasts, jobs,
+  listeners and `db::after_commit` work (a file removed) go out only on commit needs its own test. Give the test app a
+  listener that refuses the change's event inside the transaction,
+  `events.listen_at_dispatch(async |_: Event<MessageDeleted>| -> laravel::Result<()> { Err(…) })`, call the tool over
+  the endpoint, and assert nothing went out: `broadcast::fake()` with `assert_not_broadcasted::<…>()`,
+  `queue::fake()` with `assert_nothing_pushed()`, a fake disk where the file still `exists`, a plain `events.listen`
+  counter still at 0, the rows unchanged. Install `queue::fake()` only after the setup: sending the setup's message
+  pushes jobs of its own. Counter-proof: drop the refusing listener; the test must go red (the event broadcast, the
+  file gone, the counter at 1). Turning the counter into a second `listen_at_dispatch` proves nothing: the refusing
+  listener before it ends the dispatch, so it never runs (laravel-rust 0.3.0, mcp-access 0.10.0).
 - **Counter-proofs in a warm build cache need a fresh mtime.** Cargo rebuilds by modification time. A file restored
   or copied in with an older mtime than the last build (a mutation run before, a cache kept per name) is taken as
   unchanged, and the tests run the previous mutation's binary. Symptom: the *original* goes red with exactly the
