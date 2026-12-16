@@ -15,7 +15,8 @@ each step below says which one to open. Read this once at the start of a session
 | Framework skills in `.agents/skills/` (`writing-laravel-rust-apps`, `database-and-models`, `validation-and-input`, `auth-and-authorization`, `testing-laravel-rust-apps`, `queues-and-workflows`, `inertia-frontend`) | always — they own every framework API |
 | `rust-best-practices` | plain Rust beyond the framework |
 | `laravel-rust-backend`, `-inertia`, `-security`, `-performance`, `-testing` | the area you touch |
-| `laravel-rust-packages` | anything inside a package |
+| `laravel-rust-packages` | anything inside a package: its design, routes, UI, MCP tools, hooks |
+| `laravel-rust-package-releasing` | a package's tests and CI, repository, README, versions, publishing |
 | `laravel-rust-project-setup` | CI, lints, dependencies, upgrades |
 
 On conflict the framework skills win for framework APIs (`laravel::Result`, not `anyhow`). Known exception: ids are
@@ -143,12 +144,13 @@ Everything else: `laravel-rust-security`.
 
 ## 10. Packages and releases
 
-Published crates have users; crates.io can yank, never take back. The full procedure is in `laravel-rust-packages`
-("building and releasing", "repository, CI and release"); these are the points a session must not miss:
+Published crates have users; crates.io can yank, never take back. The full procedure is in
+`laravel-rust-package-releasing` ("versions, semver", "repository, CI and release"); these are the points a session
+must not miss:
 
 - **Semver strictly.** In 0.x an additive change (a new function, a new variant at the end of a `#[non_exhaustive]`
   enum, an optional new prop) is a patch; a break is a new minor, named in the CHANGELOG with what an app must do.
-  **The semver rule** (the same words in `laravel-rust-packages`, "Versions and changelog"): additive is a patch;
+  **The semver rule** (the same words in `laravel-rust-package-releasing`, "Versions and changelog"): additive is a patch;
   whatever an app could rely on breaks only in a new minor, including accepting less than before (a refused input, a
   stricter limit, a program that no longer starts). Only a security fix may ship such a break as a patch, with an
   Upgrading note in the CHANGELOG. A crate that registers through `inventory` releases a minor only together with

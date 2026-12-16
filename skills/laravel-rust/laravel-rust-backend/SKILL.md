@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-backend
-description: Backend patterns and traps for Laravel for Rust apps beyond the starter skills — i64 ids (not the starter's u64), one action per operation shared by handler, console and MCP, one way per thing, model updates that leave memory stale, transactions that swallow everything, row locks for rules across rows (the last admin), enum columns that fail on unknown stored values, moving data out of old tables in a migration, renaming a table in a migration (sequence, indexes, a refusal whose way out works), input structs without serde(flatten), format rules that accept more shapes than the column holds (hex_color), a left-out field means unchanged (never serde(default) on a bool), transforms that only run on Valid<T>, runtime module switches as an enum with typed feature flags, per-user language, the language of mail to someone who chose none (only a mail bound to the asking browser follows the request), background tasks that start without the language scope, texts outside a request and plural messages (CLDR via ICU4X), mail and job timeouts (lettre, spawn_blocking), jobs whose clean-up a worker's timeout skips, errors whose headers only exist after the response boundary (429 Retry-After), private types in package handlers, console commands (language scope, exit codes, &mut Console, no terminal, password links without a request), running the built-in WebSocket server, and forms sent to an address without a route (0.3's GET/HEAD-only fallback). Use when writing handlers, actions, models, migrations, input structs, feature flags, localization, mail, jobs, console commands or fallback routes.
+description: Backend patterns and traps for Laravel for Rust apps beyond the starter skills — i64 ids, one action per operation shared by handler, console and MCP, stale models after query updates, transactions and row locks (rules across rows, get-or-create in someone else's transaction), unique checks, migrations that move or rename data, enum columns with unknown values, input structs (left-out fields, format rules, unknown enum values), runtime module switches as typed feature flags, per-user and per-mail language with laravel-rust-localization (scopes, cookies, plurals, background tasks), mail and job timeouts, the context per database, errors whose headers exist only after the response boundary, console commands, WebSockets, and error pages rendered after all middleware. Use when writing handlers, actions, models, migrations, input structs, feature flags, localization, mail, jobs, console commands or fallback routes.
 ---
 
 # Laravel Rust: backend patterns and traps
@@ -164,6 +164,52 @@ with the app on its own connections (`laravel-rust-testing` §6, "A real deadloc
 `refresh_database()`"): ten rounds of two first exchanges through `task::map` on MySQL — `[200, 500]` with
 `db::transaction`, `[200, 200]` with the retries.
 
+**Get-or-create inside a transaction you don't own: lock one row that is always there** (checked on 0.3.0, Postgres
+17, MySQL 8.4, MariaDB 11.8, SQLite). Symptom: opening "the" conversation of a pair or "the" channel of a project
+fails as a `500` when two do it at once, but only on MySQL/MariaDB, and only when called from an outer transaction such
+as an MCP tool's: `Duplicate entry … for key '…_unique'` (MySQL), `1020 Record has changed since last read` (MariaDB)
+or `1213 Deadlock` at the `insert ignore`. Three causes add up:
+- Inside an open transaction the framework doesn't retry: `transaction_with_attempts` runs once (`attempts.min(1)`),
+  so the net the core function relies on is gone.
+- Whatever the app reads before the lock (a permission check, `may()`) fixes the REPEATABLE READ snapshot. The later
+  "is it there yet?" read is stale and the insert hits the unique index. A test app whose permission check reads no
+  database never shows this: let the test app read its rights from a table.
+- Locking a key that isn't there yet locks only the index gap. Gap locks don't conflict, so openings of **different**
+  but neighbouring keys deadlock at the insert (measured: 36 of 50 parallel openings of different channels in the
+  core, 49 of 50 through MCP).
+
+Rule: every get-or-create locks one fixed row first (a table such as `chat_locks` with a row `opening`, inserted by
+the migration), then the existing row if there is one, then reads. Take that lock before the app's callbacks in the
+outer transaction. Measured, 50 parallel openings: 0 failures on all four databases. Spreading the lock over 16 rows
+by hash brings the gap deadlocks back (40-47 of 50), so it has to be one row. Its price is that openings run one
+after another: p99 0.9-1.5 s for 50 at once through MCP (0.3-0.6 s through the core's own short transaction). Every
+callback that runs under the lock adds to everyone's wait: +50 ms in `may()` gives p99 3.3-4.1 s, +1.1 s ends in the
+framework's 30 s request timeout (`503`). Keep callbacks under such a lock fast, and say so in their docs. Don't
+create the row lazily (`insert ignore` + `for update` deadlocks itself on MySQL, S then X); a missing row is an
+error that names the migration.
+
+**On SQLite a change that reads first and writes later fails at once when another change writes** (checked on 0.3.0).
+SQLite has no row locks, so `lock_for_update` leaves its clause out there, and a transaction begins deferred: its read
+takes a shared lock, its first write must upgrade it, and while another connection holds the write lock that upgrade
+would deadlock, so SQLite answers `SQLITE_BUSY` without waiting for the busy timeout. Symptom: "the SQLite database is
+locked by another connection's write, and the busy timeout passed" or "another connection wrote to the SQLite database
+after this transaction read it" as a `500`, also for changes of **different** rows (measured: 81 of 160 parallel
+changes of neighbouring contacts; the loser of two changes on one version got `500` instead of `409`). Retries alone
+are not enough, as the framework retries at once (in a repeated run 1 of 160 still failed after five attempts). On SQLite, take the
+database's write lock first with a write that changes nothing, then read; the write waits for the busy timeout:
+
+```rust
+// SQLite has no row locks and ignores `for update`: a write that changes nothing takes the database's lock first.
+if db::default_connection()?.driver() == Driver::Sqlite {
+    db::table("contacts").filter(col("id").eq(id)).update(values! { version: col("version") }).await?;
+}
+let contact = Contact::query().lock_for_update().find_or_fail(id).await?;
+```
+
+Keep `transaction_with_attempts` around it as the net for deadlocks on the other databases. Test the order with
+`db::listen` per driver (SQLite: an `update` of the table first, then the `select`), and prove the waiting with an app
+on its own connections against a real SQLite file (`laravel-rust-testing` §6): 0 of 800 failed afterwards.
+
 **One row locked against a foreign key — and the row that is gone after the wait.** Locking a parent row
 `FOR UPDATE` makes every insert that references it wait: the foreign-key check takes `FOR KEY SHARE` on the parent,
 which conflicts with `FOR UPDATE` but not with `FOR SHARE` (a `FOR SHARE` lock lets the insert through). That is how a
@@ -189,6 +235,34 @@ To see the other order live (the locker first), stop the locking transaction rig
 `begin; lock table <the table it writes next> in exclusive mode; select pg_sleep(3); commit;`. `EXCLUSIVE` lets its
 plain selects pass and blocks its first write, so its row lock is held while the other side tries.
 
+**Locking two rows doesn't lock their children: decide on the children as they are when you write** (checked on
+0.3.0, Postgres 18, MySQL 8.4). Symptom: `duplicate key value violates unique constraint` (MySQL `Duplicate entry`), a
+`500`, when two merges run at once: two people, and at the same time two organizations they belong to, with a link
+table under `UNIQUE (person_id, organization_id)`. Cause: each merge locked only its own two parent rows and decided
+which link rows were duplicates from the relations it had eager-loaded with them. The other merge moved those link
+rows in between, so `UPDATE … SET person_id = <into> WHERE person_id = <from>` produced a pair that already existed.
+Retrying on the unique error doesn't help, the same plan meets the same rows. Rule: inside the transaction, read the
+child rows the write depends on again, with `lock_for_update()` and a fixed `order_by(id)`; decide duplicates from that
+read, and update by the ids you read (`filter(col("id").is_in(&ids))`), not by the parent key. The other writer locks
+the same rows in the same order and waits. Test it deterministically with a listener of an at-dispatch event that runs
+the other side's change inside the transaction after the first read, and prove the lock with two tasks against a real
+Postgres and MySQL: without `lock_for_update` the failures came back in 60 of 60 and 55 of 60 rounds.
+
+**A state that belongs to a key is not guarded by locking some other row** (checked on laravel-rust 0.3.0, Postgres 18,
+MySQL 8.4, MariaDB 11.8, SQLite). Symptom: blocking one email address "by hand" through two contacts that both list it,
+at the same moment, answers success twice, with two audit entries for one stored row (Postgres 39 of 40 rounds, MySQL
+40 of 40), and MariaDB answers `500` (40 of 40). Unblocking twice "succeeds" twice the same way. Cause: each request
+locked its own contact, then asked "is the address blocked?" and wrote (upsert or delete). The block belongs to the
+address, not to the contact, so the two locks never met and both reads saw the old state. Rule: let the key's own row
+decide, at once, before anything else in the transaction:
+- Create: `insert_or_ignore` the key's row first and look at the rows it inserted: `0` means "exists already", a field
+  error, not a second success. A later refusal (say the address isn't the contact's) rolls the insert back.
+- Remove: read the key's row with `lock_for_update()` first, then delete it. `None` means "not there".
+- Take the key's row before the parent row on every path, so creating and removing lock in the same order. On SQLite
+  take the write lock first, as above.
+Answer and event carry what was stored, not what the request asked for. Prove it with two contacts sharing the key and
+both changes at once, on all four databases: a test that runs the two on one connection stays green without the fix.
+
 ### 3.4 Unique check + unique index
 
 Validate uniqueness in the action **and** keep the unique index. Under concurrency the index wins and the loser gets a
@@ -197,7 +271,11 @@ database error — map it to the field error instead of a 500.
 ### 3.5 Migrations
 
 Forward only; never edit a migration that ran anywhere shared — add a new one with a current timestamp. Put every
-index the new queries need into the same migration. `truncate` refuses filtered queries since 0.1.5.
+index the new queries need into the same migration. `foreign_id(..).constrained()` / `.references(..)` adds the
+foreign key but **no index** (0.3.0): Postgres and SQLite then read the whole child table for every filter on that
+column and for every `ON DELETE CASCADE` check when a parent is deleted (only MySQL/MariaDB index a foreign key on their
+own). Add `table.index("parent_id")` unless a unique or composite index already starts with the column, and keep it
+in a test with `schema().has_index(table, columns)`. `truncate` refuses filtered queries since 0.1.5.
 Since 0.2 the migrations are declared once at module level — `laravel::db::migrations!(fn migrations =
 "database/migrations");` — and registered with `.with_migrations(migrations())`. A migration that changes schema
 the framework builds itself (`queue::tables!`, sessions, cache) must check what is there (`has_index`,
@@ -286,7 +364,8 @@ The text column doesn't change what input needs: a `#[laravel::input]` field of 
 **Symptom:** a query with `Column::is_in(ids)` (or `col(..).is_in`) over a very long list fails with
 `encountered unexpected or invalid data: PgConnection::run(): too many arguments for query: 65536`.
 **Cause:** the query builder compiles `is_in` to `in ($2, $3, …)`, one placeholder per value; Postgres (and sqlx) take
-at most 65 535 bound values per statement, and the query's other conditions count too. An empty list compiles to
+at most 65 535 bound values per statement (SQLite 32 766: `too many SQL variables`; Postgres may already refuse a
+very long list with `value too large to transmit`), and the query's other conditions count too. An empty list compiles to
 `0 = 1`, and `db::any([])` matches no rows, so an empty list never means "all".
 **Behavior:** it fails closed: the error comes before the statement runs, so a `delete` removes nothing, not part of
 the rows; no panic. Duplicate values count against the limit.
@@ -334,6 +413,16 @@ both answer as invalid input, none as 500.
 A rule of your own that lets "anything else" through as text (a VAT number outside the countries it knows) still needs
 the printable-text rule next to it: a NUL byte reaches Postgres as a 500, a bidi override is stored. Put both on the
 field, and test a NUL and a bidi character through every caller.
+
+### 4.3 An unknown enum value in a body fails before your rules run (checked on 0.3.0)
+
+**Symptom:** a body field typed as an enum (`kind: ContactKind`) answers a value it doesn't know with the framework's
+generic message, while the same value in a query string, parsed by your own code, answers with yours: two texts for
+one mistake.
+**Cause:** the unknown variant fails while the body is deserialized, before the rules with their messages run.
+**Rule:** where the wording matters, replace the field's error after `request.parse()`: take the `InvalidInput`,
+rebuild it with your message under that field and the others unchanged. Test the body and the query with the same
+wrong value and assert the same message.
 
 ## 5. Feature flags, modules, settings
 
@@ -426,9 +515,23 @@ one leaf. ICU4X traps met on the way:
 ### 6.2 The user's language is a scope, not a cookie — and the browser's language is no choice
 
 Store the choice in `users.locale` (NULL = follow the browser). A middleware in the `web` stack before Inertia runs the
-rest of the request in `Scope::new(scope.translator().clone(), locale).with_supported(..)` and sets
-`Content-Language`; `trans()`, the Inertia `locale` prop and validation messages follow. Setting the `locale` cookie
-instead fails: the web stack encrypts cookies while `DetectLocale` reads them raw, and a cookie is per device.
+rest of the request in the current scope switched to that language, `scope.with_locale(locale).run(next.run(request))`
+(laravel-rust-localization 0.5.3 and later); `trans()`, the Inertia `locale` prop and validation messages follow.
+`with_locale` keeps the translator, the offered languages and `translations_once`; a fresh `Scope::new(..)` knows
+neither, so every page got all translations again. Since 0.6 it matches the language against the offered ones as the
+browser's header is matched (`de-AT` gives `de`; one the app doesn't offer leaves the scope as it was), and the package
+names the switched language in `Content-Language` itself (the last switch to start wins): don't set the header in the
+middleware. Writing the `locale` cookie yourself fails (the web stack encrypts cookies, `DetectLocale` reads them raw),
+and a cookie is per device: a browser's own choice goes through the package's `remember_locale`, an account's into
+the column.
+
+**Following the browser again removes the package's cookie on the package's path.** A "browser language" entry calls
+`laravel_rust_localization::forget_locale()` (0.6): the middleware removes the cookie `remember_locale` set, on `/`.
+Removing it by hand with `Redirect::without_cookie("locale")` uses the session's path: under `SESSION_PATH=/manager`
+the browser keeps the cookie, because it deletes only on matching name **and** path, and a test with
+`assert_cookie_expired("locale")` stays green. Remove a cookie someone else set with the path and domain it was set
+with (read them in that package's source), and test under a session path other than `/`, where the two differ: the
+removing `Set-Cookie` carries `Path=/` and `Max-Age=0` (laravel-rust 0.3.0, laravel-rust-localization 0.5.3).
 
 **Don't write the browser's language into `locale` at registration.** It then counts as the person's own choice: the
 pages stop following the browser, and nobody can tell it from a real choice. But mail sent outside a request (a job,
@@ -515,7 +618,8 @@ A killed process (deploy, OOM, `kill -9`) stops it the same way.
 - **An access decision the application must make is a required method, not a default.** When another package's
   trait decides it with a default that allows (api-tokens' `may_grant` is `Ok(true)` unless implemented), an
   application that forgets it opens everything, the administration included. Add a required method on your own
-  trait, answered with an exhaustive `match` over the enum (`fn may_reach(&self, area: Self::Area)`), and check it in
+  trait, answered with an exhaustive `match` over the enum (`fn may_reach(&self, area: Self::Area, ..)`; mcp-access 0.10
+  also passes a `Reach`, `Granting` or `Through(&token)`, so a token can be held to less), and check it in
   addition everywhere the decision falls: issuing, offering and every request. Test with a holder whose default allows
   everything: a token carrying the closed ability still reaches nothing, and counter-check each place.
 - A package that needs the app's user type stores a generic fn pointer (`actor::<U>` loading
@@ -526,6 +630,18 @@ A killed process (deploy, OOM, `kill -9`) stops it the same way.
   error, an MCP tool result with the seconds to wait), `error.downcast_ref::<laravel::rate_limit::TooManyAttempts>()`
   and read `retry_after()` (round up to whole seconds, at least 1, as the framework does) and `limit()`, then set the
   headers yourself. A plain `abort(429)` carries no readable wait time: say "try again in a moment", don't invent one.
+- **What the framework remembers hangs on the context, not on the connection.** Work for another database inside a
+  request (`db::using_connection`, a tenant's work from a central request) read the central value of a feature flag,
+  and the other way round: flag memos, `laravel::once`/`once_for` (route model binding included), the cache's memo
+  store, permissions' memory of what someone holds (keyed by tables and user id, so equal ids collide) and
+  `current_token` all live in the `Context`. Run such work in a fresh context that takes over only the database
+  transaction; laravel-rust 0.3 has that only in `laravel_core::context::Internals::fresh()`, which its docs reserve for
+  the framework's crates (a public `Context::fresh()` is a wish to the framework). A request that belongs to the tenant
+  entirely keeps its own context, or pages with a session answer `500` (laravel-rust 0.3.0, laravel-rust-multi-tenant).
+- **A step of a several-step removal checks whether it is still needed**, instead of following the status from before
+  the first try. Deleting a tenant: `DROP DATABASE` succeeded, `DROP ROLE` failed; the second try dumped first and
+  failed on the missing database, and "dump failed" left the tenant suspended without a database for good. Ask
+  `database_exists` before each step, and test "step 2 of 3 failed" (force the dependency with a `GRANT`).
 
 ## 8. Console, scheduler, WebSockets
 
@@ -538,6 +654,15 @@ A killed process (deploy, OOM, `kill -9`) stops it the same way.
   `--debug`, no metrics, unsafe defaults (origins `*`, no rate limit). Set origins, rate limit, max connections and
   sizes explicitly, run under a supervisor bound to 127.0.0.1 with TLS at the proxy, probe `/up` and `connections`.
   Split "dev only" in docs into core vs operations by reading the source before deciding.
+
+- **A broadcast sent inline fails the request after its write committed** (checked on laravel-rust 0.3.0). With the
+  `sync` queue connection a broadcast is delivered during the request. When Reverb can't be reached, the request
+  answers 500 ("couldn't send the broadcast to Reverb", or "database transaction committed, but …" when it ran in a
+  transaction), although the change is stored. A client that retries on 5xx then sends it twice unless the route is
+  idempotent (a client key), and a page that writes on a timer, such as a presence heartbeat, turns a Reverb outage
+  into an error every cycle without the user doing anything. Queue broadcasts outside local development
+  (`QUEUE_CONNECTION` other than `sync`, a worker running), make writes a client may retry idempotent, and let
+  periodic requests stay quiet after the first failure.
 
 ### 8.1 Console commands (checked on laravel-rust 0.2.0 and 0.3.0, building a "create the first admin" command)
 
@@ -633,6 +758,16 @@ for every 404, not only the form. Tests: de and en (`<html lang>` and text), an 
 foreign referer, a route's own 404 for Inertia stays the Error page, JSON keeps `{"message":"Not Found"}`, and a
 `public/` file still loads.
 
+**The same trap without a fallback route (checked on 0.3.0):** an answer given before the language middleware runs,
+such as a tenant package's host check placed first (an unknown host's `404`, a suspended tenant's `503`), is rendered
+at the outermost boundary as well. Wrapping `next.run` in the language scope from a middleware placed before it is
+not enough, and a test that only proves the order (a header that middleware sets) passes while the page still shows
+keys. Place a middleware first (`prepend` in `with_middleware`, which runs after the providers), open the visitor's
+`Scope` there, and render the still unrendered `404`/`503` (no content type, not `expects_json()`) inside it, as
+above. Check the text of the page, de and en. Two versions of laravel-rust-localization in one build (the app on one,
+a package on another; `cargo tree -i laravel-rust-localization@<version>`) are two separate scopes: `t()` then prints
+keys although the scope is open.
+
 ## Review checklist
 
 - [ ] Reads like Laravel: domain names, short steps, framework forms, no single-use abstraction.
@@ -641,6 +776,8 @@ foreign referer, a route's own 404 for Inertia stays the Error page, JSON keeps 
 - [ ] No starter example code left running.
 - [ ] Models reloaded or updated after query updates; write conditions in `WHERE`.
 - [ ] Unique violations map to field errors; indexes in the migration; migrations safe on fresh and old schemas.
+- [ ] Every foreign key someone filters on or cascades from has an index of its own or as the first column of
+      another (`foreign_id` adds none).
 - [ ] Data moved out of old tables: what can't move and every changed meaning counted in a log warning after the
       commit, special rows marked, sequences beyond every old id, a test with old data proving "not more, not less",
       and what holds only on Postgres said so.
@@ -654,8 +791,18 @@ foreign referer, a route's own 404 for Inertia stays the Error page, JSON keeps 
       rows, and the decision rests on that read, not on the locking query's filter.
 - [ ] A row lock whose row may be deleted meanwhile checks the result (`.first().or_abort(404)`); load tests
       mix deletes in.
+- [ ] A read-then-write change also holds on SQLite: there it takes the write lock first with a write that changes
+      nothing (`lock_for_update` does nothing there), proven with parallel changes on a real SQLite file.
+- [ ] A public search that makes each word a condition caps the words and their length (say ten words of 100
+      characters); measured: 40 000 words took 64 s per search on 10 000 rows.
 - [ ] A count `FOR UPDATE` followed by an insert runs in `transaction_with_attempts`, not `db::transaction`: on
       MySQL/MariaDB the first two rows for one key deadlock on the gap; what fails after the last attempt is retryable.
+- [ ] A get-or-create that may run inside someone else's transaction (an MCP tool) locks one fixed, always present
+      row first, before the app's callbacks; proven with parallel openings of different keys on MySQL/MariaDB and a
+      test app whose permission check reads the database.
+- [ ] A state that belongs to a key (a blocked address, a flag per email) is decided by the key's own row, inserted
+      with `insert_or_ignore` (count the rows) or locked `FOR UPDATE` before removal, not by "read, then write" under
+      a lock on another row; proven with two parents sharing the key, at once, on all four databases.
 - [ ] Enum columns only where removing a variant ships a data migration; otherwise text plus a lenient accessor.
 - [ ] Lists of any length passed to `is_in` by a public function: the 65 535-parameter limit named in `# Errors` or
       chunked, duplicates removed.

@@ -58,7 +58,7 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 ```
 A package inside the app takes `[lints] workspace = true`; a published package has the one lint list of
-`laravel-rust-packages` §10 (crate table plus the `lib.rs` header), stricter than the app's. Don't enable
+`laravel-rust-package-releasing` §3 (crate table plus the `lib.rs` header), stricter than the app's. Don't enable
 `unreachable_pub`: package migrations must be `pub`.
 Fix a lint rather than silencing it; when silencing is right, `#[expect(clippy::…, reason = "…")]`, never `#[allow]`.
 `cargo clippy --fix` may rewrite such an attribute and drop its `reason` — read the diff after `--fix`. A field only
@@ -187,6 +187,14 @@ and origin kept, unused parts left out) than waited for.
 - **Every check needs a counter-proof** (violate it on purpose → red). Shell traps found that way: `git grep -E` has
   no reliable `\s`/`\w` (use `-P`); a function at the end of a pipe runs in a subshell (`shopt -s lastpipe`);
   `git grep` without `--untracked` misses new files.
+- **A check script fails closed: "found nothing" is not "didn't look".** `scripts/check-clean.sh` ended with `0` in a
+  container and found nothing, not even a TODO planted on purpose: git refused the tree ("detected dubious
+  ownership"), and the script read only the output of `git grep … | rule`. `grep`/`git grep` exit `1` for no match
+  and `2` or more (`128` for git) when they didn't search. Send every search through a wrapper that passes `0`/`1`
+  and reports and fails on anything higher, end every pipeline with `|| failed=1` under `set -o pipefail`, and find
+  the root with `root=$(git rev-parse --show-toplevel) || exit 2`. Counter-proof: a fake `git` first in `PATH` that
+  passes `rev-parse` through and exits `128` otherwise; the old script exits `0`, the fixed one `1`. A suspiciously
+  short run hints at it, but proves nothing (cache).
 
 ## 6. The starter and upgrades
 

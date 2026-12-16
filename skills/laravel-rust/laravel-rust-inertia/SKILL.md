@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-inertia
-description: Inertia v3 + React + Tailwind 4 + shadcn traps in Laravel for Rust apps that the starter's inertia-frontend skill doesn't cover — toasts via flash and middleware order, success vs navigate events, page props shadowing shared props, prefetch and server side effects, useForm keeping secrets as defaults, unticked boxes and empty lists that send nothing, props in browser history, 409 with X-Inertia-Redirect, a record deleted while its page is open, Referrer-Policy surviving Inertia visits, the pages/ glob bundling tests, props! shorthand, pagination, breadcrumbs, Radix dialogs and measuring libraries, a lazily loaded part whose chunk failed (retry needs a page reload), date fields in the app's language, focus lost to inert, focus rings that tailwind-merge, border-0 or opacity-0 hide, shadcn presets, Tailwind source(), vite-plus and its pinned Vite core, page-prop TypeScript generated with ts-rs (serde attributes it ignores, Timestamp via wayfinder's #[typescript], name collisions). Use when building or reviewing pages, forms, toasts, shared props, layouts, lazy parts and error boundaries, date filters, typed page props, or frontend build setup and updates.
+description: Inertia v3 + React + Tailwind 4 + shadcn traps in Laravel for Rust apps that the starter's inertia-frontend skill doesn't cover — toasts via flash, success vs navigate, props shadowing shared props, prefetch and server side effects, props in browser history and encrypted history over plain HTTP, a proxy's 502 shown as a dialog, an offline copy kept by a service worker, useForm defaults and unsent checkboxes, 409 redirects, records deleted while open, date fields, focus and focus rings, lazily loaded parts that fail, shadcn and Tailwind setup, vite-plus, and page-prop TypeScript generated with ts-rs. Use when building or reviewing pages, forms, toasts, shared props, layouts, lazy parts and error boundaries, service workers, typed page props, or the frontend build.
 ---
 
 # Laravel Rust: Inertia frontend traps
@@ -116,6 +116,13 @@ logout. `clear_history()` only works with `encrypt_history(true)` (global in `Ha
 render). One-time secrets (2FA secret, recovery codes) go into `inertia::flash`, which isn't kept in history. Check in
 the browser: visit, navigate away, change state, go back, inspect `history.state.page.props`.
 
+`encrypt_history(true)` (the starter sets it) needs a secure context: Inertia encrypts `history.state` with
+`crypto.subtle`, which exists only over HTTPS or on `localhost`. Under plain HTTP on any other address (a container's
+IP in an E2E run) the server answers right (`POST /login 302`, then `200`) while the page stays where it was with its
+button disabled, and the console says "Encryption is not supported in this environment. SSL is required." Test such
+an app over HTTPS or `localhost`, or start Chrome with `--unsafely-treat-insecure-origin-as-secure=http://<host>:<port>`;
+when a visit hangs despite a `200`, read the console before suspecting login, cookies or CSRF (Inertia 3).
+
 ### 2.5 `props! { x }` shorthand only borrows
 
 For a nested `Props` value write `x => x`; the shorthand borrows, and the nested value then lacks `Serialize`.
@@ -163,6 +170,74 @@ same document, so the browser keeps the first page's policy and sends no `Refere
 Test it where the fix lives: a Vitest that clicks each link and asserts the click is not prevented and
 `router.visit` is never called (a server test can't tell the two links apart: the server answers both the same), plus
 an E2E that leaves by each link, submits a form on the next page and checks it lands where it should.
+
+### 2.11 Behind a reverse proxy, a stopped app answers 502, not a network error
+
+**Symptom:** the app runs behind Caddy (nginx alike) and is stopped or restarting. An Inertia `router.post` (signing
+out, saving) shows Inertia's error dialog with an empty page instead of the app's "you need a connection" toast;
+`onNetworkError` never fires. A service worker whose fallback sits only in `catch` around `fetch` passes the empty 502
+to the browser ("This page isn't working").
+**Cause:** the browser reaches the proxy, so nothing throws. The proxy answers 502 (or 504 on a timeout) without the
+`X-Inertia` header; Inertia treats it as a non-Inertia response and calls `onHttpException`, then shows the dialog.
+**Rule:** treat 502 and 504 like no connection, and only those: they are the gateway's answers (RFC 9110 15.6.3,
+15.6.5). A 500 or 503 comes from the app as its own error page and must stay visible, or the "no connection" message
+lies.
+
+```tsx
+const isProxyWithoutServer = (status: number) => status === 502 || status === 504;
+router.post(url, {}, {
+    onNetworkError: () => { toast.error(t('app.needs_connection')); return false; },
+    onHttpException: (response) => {
+        if (isProxyWithoutServer(response.status)) { toast.error(t('app.needs_connection')); return false; }
+    },
+});
+```
+In a service worker, the same check after `fetch` for navigations: 502/504 → the offline page (or the kept copy),
+everything else passes through, and a 5xx is never stored as a copy. Side effects that must only follow a real success
+(ending a push subscription on sign-out, forgetting local data) belong in `onSuccess`, not before the request.
+Vitest: call `onHttpException` with 502 and 504 (expect `false` and the toast) and with 500 (expect `undefined`, no
+toast). Prove it in a browser behind a real proxy with the app process stopped; the browser's offline switch doesn't
+produce a 502 and doesn't reach the service worker's own fetches. Checked with Inertia 3.11 and Caddy 2.
+
+### 2.12 A service worker that keeps an Inertia page for offline
+
+What went wrong keeping one page (a chat) usable offline, checked with laravel-rust 0.3.0, Inertia 3.11 and Chromium,
+with the app's server really stopped:
+
+- **Every asset is cached, the page stays white: `Vary`.** The app sends `Vary: Accept-Language, Cookie` on built
+  files too, and `cache.match(request)` honors it: the page's request carried other headers than the worker's own
+  fetch that stored the file. Look up hashed build files with `match(request, { ignoreVary: true })`, also when
+  checking "already stored?", and let the test cache honor `Vary`, or no test notices.
+- **Lazily loaded parts are missing.** A fixed list of first files doesn't know the `React.lazy` chunks, and following
+  the manifest's `dynamicImports` loads the whole app (`app.tsx` imports every page dynamically). The page tells the
+  worker what it really loaded: a `PerformanceObserver({ type: 'resource', buffered: true })` from the start, filtered
+  to `/build/assets/` (`getEntriesByType` stops at 250 entries).
+- **Ask the worker of your own registration, once it is `activated`.** After a deploy, a change of language or a
+  sign-in from a guest page in another language the page registers the worker under a new address
+  (`/sw.js?lang=…&v=<build>`), and the new worker's `activate` clears the old caches. A request sent to the old one
+  (`navigator.serviceWorker.ready`, `registration.active`) or on `controllerchange`, which fires at the *start* of the
+  activation, is wiped right after. Take the worker of the page's own `register(address)` in the order
+  `installing ?? waiting ?? active`, wait for `statechange` to `activated` (ask nobody on `redundant`), then
+  `postMessage`. A unit test puts an active old and an installing new worker side by side and expects the message only
+  at the new one, after `activated`; without it the mutant "active before installing" survived, and E2E found it.
+- **The worker never fetches a page itself.** To the server it is a visit with the person's cookies, not a prefetch
+  (`request.prefetch()` reads `Purpose`, `Sec-Purpose`, `X-Moz`, none set): it ran `remember(&MODULE)` and sent
+  everyone into the chat after each deploy, and a page fetched by the worker lacks the lazy parts only the real page
+  loads. `activate` only deletes, and only on a real change of build; until the next visit an offline page of its own
+  answers (own CSS, de/en, `prefers-color-scheme`, no data, `503`). A background fetch that can't be avoided sends
+  `Purpose: prefetch` (fetch may set it, `Sec-Purpose` not), with a feature test that the remembered state stays.
+  Before adding any background fetch of a page (worker, preload, health check with a session) read the route's
+  middleware and compare the database before and after it.
+- **The copy's `page.url` replaces the address before your first effect.** Opened offline, `/chat/conversations/10`
+  showed the list: Inertia's start (`router.init` → `page.set`) pushes the kept page's `url` into the history when it
+  differs from `location`, before the page's first `useEffect`. Read the opened address from
+  `performance.getEntriesByType('navigation')[0].name`, which keeps the loaded URL (after redirects), on the first
+  effect only. Vitest can't see it, because `setup.ts` replaces the router; prove it in a real browser.
+- **Proving it.** `Clear-Site-Data: "cache", "storage"` on sign-out removes the worker too, so every sign-in after a
+  sign-out is a fresh browser whose first page loads before the worker: that is the case to test, not a warmed-up
+  browser. The browser's offline switch doesn't reach the worker's own fetches: stop the app's server (behind a proxy:
+  §2.11). Simulate a deploy with a new build (change CSS, `npm run build`; the Inertia version comes from the
+  manifest), once on the kept page and once elsewhere.
 
 ## 3. Forms
 
@@ -214,6 +289,34 @@ button. Traps:
   (UTC midnight → the day before west of London), and format back with `getFullYear/getMonth/getDate`.
 - react-day-picker + date-fns weigh ~23 kB gzip. Load the calendar with `lazy(() => import('./day-picker'))` inside
   the popover, or every table page pays for it (measured: +24 kB → +2 kB for the popover alone).
+
+### 3.5 A notice at the top of a form stays out of sight with `preserveScroll` — and a dialog takes the focus back down
+
+**Symptom:** a form or a confirm dialog sends with `preserveScroll`; the server answers with an error that belongs to
+no field (someone else changed the record: an optimistic-lock conflict). The page shows a notice at its top, but the
+user stands at the save button far below, on a phone always, and sees nothing happen.
+**Cause:** `preserveScroll` keeps the scroll position where the button was. When the request came from a Radix
+dialog, closing it hands the focus back to the button that opened it (`onCloseAutoFocus`), which scrolls down again,
+even after the notice has scrolled itself into view.
+**Rule:** such a notice brings itself into view and takes the focus; a dialog that was confirmed doesn't return the
+focus. A cancelled dialog still does.
+
+```tsx
+const notice = useRef<HTMLDivElement>(null);
+useEffect(() => {
+    if (message) {
+        notice.current?.scrollIntoView({ block: 'center' });
+        notice.current?.focus({ preventScroll: true });
+    }
+}, [message]);
+// <Alert ref={notice} tabIndex={-1} …>
+
+const confirmed = useRef(false);   // set in the dialog's submit
+<DialogContent onCloseAutoFocus={(event) => { if (confirmed.current) event.preventDefault(); confirmed.current = false; }}>
+```
+Prove it in the browser at phone size (390×844): change the record's version in the database, then save at the bottom
+and confirm in the dialog by keyboard. After the answer, `scrollY` is 0 (or the notice's top is inside the viewport)
+and `document.activeElement` is the notice; Escape on the dialog still returns the focus to its button.
 
 ## 4. Pagination
 
@@ -430,10 +533,12 @@ before and after with `jq -S 'del(.version)'`.
 - [ ] No page prop shadows a shared prop the root view reads.
 - [ ] No `prefetch` on links whose visit has a server side effect.
 - [ ] Pages with a stricter `Referrer-Policy` are left by full page loads only (plain links, 409 redirects).
+- [ ] Behind a proxy, 502/504 count as no connection (Inertia `onHttpException`, service worker); the app's own 500/503 stay visible.
 - [ ] Secrets not in `useForm` defaults, not in props that stay in history.
 - [ ] Forms send every shown box and checkbox list explicitly (`false`, `[]`); hidden boxes not at all.
 - [ ] No native date inputs; calendar months, weekdays and labels in the app's language; calendar lazily loaded.
 - [ ] Hand-built panels give focus back on Escape.
+- [ ] A notice that belongs to no field scrolls itself into view and takes the focus; a confirmed dialog doesn't take it back.
 - [ ] Focus rings solid in --ring, or next to a solid border that has a width; composed components (Button in a calendar, `opacity-0` selects) checked with merged classes and by pixels.
 - [ ] Lazily loaded parts sit in an error boundary; "try again" reloads the page; proven in real browsers with a server 404.
 - [ ] Out-of-range pages 404; page navigation translated.
@@ -441,4 +546,8 @@ before and after with `jq -S 'del(.version)'`.
 - [ ] `vite-plus` raised together with its `vite-plus-core` alias (dependency and override); initial load compared.
 - [ ] Prop types with ts-rs: no serde attribute from the §7.1 table without its `#[ts(..)]` twin; own prop types with `#[laravel_rust_wayfinder::typescript]` (wayfinder ≥ 0.3.1) instead of a hand-written `#[ts(as = "String")]` per timestamp; no alias in front of `Timestamp`/`Decimal`.
 - [ ] Generated prop types checked against real responses pasted as `satisfies` literals (§7.4), per permission level.
+- [ ] An offline copy by service worker (§2.12): build files matched with `ignoreVary`, loaded files reported by
+      `PerformanceObserver`, messages only to the own registration's `activated` worker, no page fetched by the
+      worker, the opened address from the navigation entry; proven with the server stopped and after a new build.
+- [ ] Encrypted history tested over HTTPS or `localhost` only.
 - [ ] Code readable for people: domain names, short steps, framework forms, comments only for the why.

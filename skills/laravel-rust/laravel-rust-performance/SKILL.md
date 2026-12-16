@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-performance
-description: Measuring and keeping Laravel for Rust pages fast — query budgets per page, feature flag queries (and why feature::all writes defaults on guest requests), what a database cache store costs, per-request memoization, saving a set of rows by difference (and the unique-index trap of a filtered "before"), N+1 that tracing hides, "repeated" statements that read different rows, transaction spans, the database queue's index, several bcrypt hashes in one request, reading query counts from traces or Postgres logs, proving every query of a page has an index (and tying an index test to the app's real query), shared translations resent on every visit, guest pages that download the app frame, and reporting numbers for every step. Use when adding or reviewing a page, shared props, middleware, a list, a cache or rate limit, a pivot/sync save, a queue, recovery codes or other hashed secrets, a layout, or when asked for query counts, response times, indexes or bundle sizes.
+description: Measuring and keeping Laravel for Rust pages fast — query budgets per page, feature flag queries (feature::all writes defaults on guest requests), the cost of a database cache store, per-request memoization, saving a set by difference, conditions from unbounded ID lists, N+1 that tracing hides, transaction spans, the database queue's index, bcrypt hashes per request, query counts from traces or Postgres logs, proving every query has an index, translations sent once, guest pages without the app frame, and reporting numbers for every step. Use when adding or reviewing a page, shared props, middleware, a list, a filter that hides records, a cache or rate limit, a set or pivot save, a queue, hashed secrets, a layout, or when asked for query counts, response times, indexes or bundle sizes.
 ---
 
 # Laravel Rust: performance from the start
@@ -14,6 +14,11 @@ For each new or changed page: SQL queries per request, response time (release bu
 from `npm run build`. Put the query count into a budget test so it can't grow unnoticed
 (`laravel-rust-testing` §3). Indexes belong in the same migration that adds the query that needs them; check plans with
 `EXPLAIN` for anything that scans.
+
+**A foreign key brings no index.** `foreign_id(..).references(..)` creates only the column and the constraint
+(laravel-rust 0.3.0). Postgres and SQLite don't index a foreign key on their own (InnoDB does), so every delete of the
+parent (the cascade or restrict check) and every `WHERE <fk> = ?` reads the whole child table. Add `table.index("<fk>")`
+in the same migration and prove it with `connection.schema().has_index(table, vec!["<fk>"])` in a test.
 
 ## 2. Where queries hide
 
@@ -80,6 +85,33 @@ anything counted as new is deleted first, then written once — or read `before`
 
 Without a lock on the owner's row, a concurrent insert of the same value now hits the unique index (an error) where
 delete-all-and-rewrite silently won; lock the owner first if two writers are possible.
+
+### 2.6 A limited eager load, and its count
+
+Where one parent may have thousands of children (an organization's people), loading all of them with every read
+bloats every list the parent appears in. `.with(Parent::children.query(|q| q.order_by(..).order_by(id).limit(50)))`
+limits **per parent** (one `row_number() over (partition by …)` query; fine on Postgres, MySQL 8, MariaDB and SQLite).
+`.with_count(Parent::children)` adds **one more grouped query** (`count(*) … group by <fk>`), not a subquery: the page
+budget grows by one. `children.count()` panics on a model read without `with_count`, so every read path uses the same
+builder. The full list gets its own paginated query in the same order.
+
+### 2.7 A condition built from every ID of a table grows with the data
+
+**Symptom:** a list that hides some records (by permission, by area, for one reader) is fast in tests and in a fresh
+installation, slow once the hidden table has a few thousand rows, and finally fails with a generic error. In one app
+an audit log hid every note from a token without the notes' area: 26 ms with 100 notes, 6.5 s with 5,000, a failed
+call with 20,000.
+
+**Cause:** the code first read every ID of the hidden kind and handed them to the query as a list; each became its own
+`NOT (… = $n …)` with several bound values. Postgres takes at most 65,535 bound parameters per statement, and the
+planner works through one condition per ID before that.
+
+**Rule:** hide by a property the rows share (`subject_type NOT IN (…kinds…)`, a join or `NOT EXISTS` against the
+table that decides), never by a list read from a table that can grow. A short list that is bounded by design (other
+admins, a handful of roles) is fine. Both columns of such a filter must be `NOT NULL` (or the condition must handle
+NULL), or `NOT IN` hides rows whose value is NULL. Test it as a budget: seed one record and then many (copy the row
+with `INSERT … SELECT … generate_series` to make 20,000 cheaply) and assert the **same query count** and that the hidden
+rows stay out. Prove the test by putting the list back and watching it fail.
 
 ## 3. Measuring without touching shared infrastructure
 
@@ -173,6 +205,10 @@ partial reloads and navigations included. In one app they were 23 of 26 kB (89 %
 texts that only change with the locale as an Inertia v3 once prop (`Prop::once()`, with a key per locale via
 `once_as`), so the client keeps them across visits; check with a second `X-Inertia` request that `translations` is
 absent and listed under `onceProps`. Share only the groups every page needs; page-specific groups belong to the page.
+laravel-rust-localization does this itself: `translations_once` since 0.5.2, on by default since 0.6 (a partial reload
+brings the translations only when it asks for `translations`). With it on, the language menu calls
+`router.flushAll()` after a change, or the client keeps the old language's texts; a middleware that switches the
+language uses `scope.with_locale(..)`, since a new `Scope::new(..)` drops the setting (`laravel-rust-backend` §6.2).
 
 **Guest pages download the app frame.** Symptom: the sign-in page's JavaScript is as big as a page inside the app;
 `public/build/manifest.json` shows the app layout (sidebar, navigation, their icons) among the static imports of the
@@ -206,6 +242,8 @@ entry **and** in the module that picks frames: a `vi.mock` counter only notices 
       — including middleware of token-checked endpoints, which runs before the token check.
 - [ ] A set of rows saved by difference (one delete, one multi-row insert); "new" computed against the rows the table
       holds, every stored/given combination tested.
+- [ ] No condition built from an ID list read from a table that can grow; hiding by a shared property, tested with
+      one and with 20,000 rows at the same query count.
 - [ ] A "repeated statement" warning traced to its call sites and rows before anything is merged.
 - [ ] Index in the migration for every new filter/sort; `EXPLAIN` for scans; index proof run with
       `enable_seqscan=off` + `auto_explain`, timings taken elsewhere; an index test also checks the app's real

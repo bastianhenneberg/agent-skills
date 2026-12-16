@@ -54,6 +54,12 @@ The most common failure in our reviews was not a bug in code but a test that sta
   helper) must turn a test red.
 - **A green mutation is a finding**, usually in the test: does the assertion hit exactly the spot? Does the value
   appear more than once in the output? Does the setup reach the mutated branch at all, or does an early return win?
+- **A refusal that changes shape needs the new shape asserted on every path that produces it.** A limit with a minute
+  and an hour bucket started answering with a message (`422` + field error for forms, `429` + `Retry-After` + message
+  for JSON) instead of the framework's bare `429`. The tests checked the message after the minute was used up; the hour
+  was tested only as "JSON gets `429`". Reverting just the hour bucket to the old error left the whole suite green,
+  because the old error is a `429` too. When you replace an error, assert what is new (body, header, field), not the
+  status the old error had as well, once per branch that maps into it. (laravel-rust 0.3.0)
 - **Mutate a rate limit's key, not only its number:** "n allowed, n+1 refused" with one token stays green when the
   key becomes global (`"mcp"`) or per token (`mcp:{holder}:{token_id}`). Test the scope: two credentials of the same
   holder share one budget, and another holder keeps its own.
@@ -250,11 +256,17 @@ read the raw header: `response.headers().get_all("set-cookie")`, and assert `loc
 `SameSite`, `Path`, `Max-Age`. Add a round trip (`with_cookies_from(&response)` on the next request) that only passes
 when the reader actually finds the value.
 
-Know the defaults before you count a surviving mutation as a gap: in laravel-rust 0.3.0 a plain
-`laravel::cookie::Cookie::new(name, value)` already comes out as `HttpOnly; SameSite=Lax; Path=/`. Removing
-`.path("/")` or `.same_site(SameSite::Lax)` leaves the header byte for byte the same, so no test can turn red; the
-explicit calls only state intent. Counter-prove the attributes the code adds itself (`Max-Age` from `.forever()`,
-a different `SameSite` or `Path`), and print the raw header once with and without the call to tell the two apart.
+Know where the defaults come from before you count a surviving mutation as a gap or as harmless: in laravel-rust
+0.3.0 the `Path`, `Domain`, `Secure` and `SameSite` a cookie doesn't set come from the session config (`SESSION_PATH`,
+`SESSION_DOMAIN`, `SESSION_SECURE_COOKIE`, `SESSION_SAME_SITE`), and `HttpOnly` is on. With the defaults a plain
+`Cookie::new(name, value)` comes out as `HttpOnly; SameSite=Lax; Path=/`, so removing `.path("/")` or
+`.same_site(SameSite::Lax)` leaves the header the same and the mutation survives. That doesn't make the call
+redundant: an application with `SESSION_PATH=/app` gets `Path=/app` without it. The same holds for a removal,
+`without_cookie(name)` or `Cookie::new(name, "")`: without the path it was set on, it expires a cookie on the session
+path, which the browser doesn't match, and the visitor keeps the old one. To make such a call testable, run the test
+in an app whose session config differs (`.with_envs([("SESSION_PATH", "/app")])`) and assert the attribute in the raw
+header of both the set and the removal (`cookie.split("; ").any(|a| a == "Path=/")`). Print the raw header once with
+and without the call to tell the two apart.
 
 ## 3. Query budgets
 
@@ -310,6 +322,12 @@ pub fn count_queries() -> Arc<AtomicUsize> {
 - **A `#[laravel::once]` is only proven by a case that asks twice.** If the budgeted page calls the memoized function
   once (no filter set, no entry that needs it), removing `once` changes nothing and the budget stays green. Add the
   case with the filter or data that makes several parts of the page ask, and counter-proof by removing `once`.
+- **A test app with `QUEUE_CONNECTION=sync` runs every dispatched job inside the counted request.** A handler that
+  only queues follow-up work (a sync of memberships, a cleanup) then pays for the whole job in the budget: three
+  queries more instead of the one `INSERT` the request costs with a database queue in production. Symptom: a budget
+  has to grow by several queries for a change that only adds a `dispatch()`. Measure with and without the dispatch
+  before raising a budget, and say in the test's comment that the job runs inline there, so a later reader doesn't
+  hunt for reads in the request. Checked against laravel-rust 0.3.0.
 - Memory cache in tests hides the queries a database cache costs in production (rate limits: 1–2 per check). Say
   so in the evidence. See `laravel-rust-performance`.
 
@@ -355,6 +373,17 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   deadlock, so the busy timeout never applies, and WAL only changes the message. Run a package's SQLite job with
   `-- --test-threads=1` and say why next to it (a framework issue, test mode only). Checked against laravel-rust
   0.3.0.
+- **The first database test binary after a rebuild is the one that times out under load.** Every change to the
+  application's code changes the slots' fingerprint, so the first test binary that uses the database (alphabetically,
+  under `cargo test`) rebuilds every slot it borrows, all its tests at once: `CREATE DATABASE`, drop everything, all
+  migrations. Later binaries find the slots built. In test mode a connection is acquired with a fixed 5-second limit
+  (`min(acquire_timeout, 5 s)`, not configurable), and this cold path is the only one long enough to hit it on a busy
+  CI machine with a slow disk. Symptom: several tests of that one file fail at once, before their body runs, with
+  `booting laravel::db::provider::DatabaseServiceProvider failed: couldn't acquire a connection to database
+  \`<connection>\`: timed out waiting for a database connection`, without the hint "a transaction ... is holding it"
+  (the pool had no connection yet); a rerun is green, and the same file takes several times as long as the others
+  even in green runs. It is not the tests' fault: don't lower `--test-threads` or move tests around in the app; report
+  it to the framework. Checked against laravel-rust 0.3.0.
 - Never assume the id a sequence hands out next: rollbacks don't reset sequences, so it depends on the tests that ran
   before. When a test needs a particular or matching id, set it when creating (§1).
 - **A second connection in a test app** comes from `.with_config(|config, _| { config.database.add_connection(
@@ -423,6 +452,82 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   counter-proof without the lock. For comparison: MySQL 8.4 with `lock_for_update().count()` held under REPEATABLE
   READ and READ COMMITTED (the row locks on the owner's existing rows already serialize), SQLite held with a few `500`
   from its busy timeout.
+- **Read nothing in a transaction before its lock — on MySQL, MariaDB and SQLite either.** InnoDB's REPEATABLE READ
+  (the default; the framework sends a plain `BEGIN`) takes the transaction's snapshot at its first non-locking
+  `SELECT`, and SQLite opens its read there. A change that first reads which parent a row belongs to
+  (`select conversation_id from messages where id = ?`) and only then locks the parent waits for the lock with an
+  old snapshot: every following plain `SELECT` sees the state before the change it waited for. Symptoms, with three
+  changes queued behind a deletion: on MySQL reactions and pins written onto the deleted row and counters drifting
+  silently (or a CHECK constraint `500`), on MariaDB `Record has changed since last read` (1020) after all attempts, on
+  SQLite `database is locked`; Postgres (READ COMMITTED, a snapshot per statement) stays green. Read such a key
+  **before** the transaction when it can't change (a message never moves to another conversation), so the lock is the
+  transaction's first statement, and make the `db::listen` order test demand exactly that, with no exception for "a
+  read of the key". Test it on a database of its own: one transaction holds the parent's row for 800 ms, the changes
+  start 150 ms apart behind it; assert invariants, not an order, because SQLite hands its lock to whichever waiter
+  tries first. Checked against laravel-rust 0.3.0.
+- **A concurrency test sees a read before the lock only if something is read there.** An account whose `may()`
+  answers from the loaded model reads nothing before the change's lock, so a test with it stays green on code that
+  asks for the rights first. In an application `may()` reads roles from the database, and that read is exactly what
+  fixes the snapshot. Give concurrency tests an account whose `may()` reads its rights from the database on every call
+  (a test user with a marker name is enough), and counter-prove on the old code: red on MariaDB (1020) and MySQL (a
+  stale value written), green after the fix.
+- **A locking read doesn't fix the snapshot; the first plain read does.** On MariaDB 11.8 (`innodb_snapshot_isolation`
+  on by default), a transaction that has only run `SELECT … FOR UPDATE` on row A, waits for row B and then locks it
+  gets B's new version, no 1020. So locking several rows one after another as the first statements is safe. Lock them
+  in one fixed order (sorted keys): the `db::listen` order test checks that locks come first, not in which order, so a
+  missing sort stays green there. Add a concurrency case with the same pair in opposite directions (merge A into B
+  while B is merged into A): without the sort, MySQL and MariaDB deadlock in about one call in six.
+- **Inside an outer transaction, `transaction_with_attempts` runs once.** A package function that retries on
+  1020/1213/1205 in its own transaction gets one attempt when the caller already opened one, as an MCP server does
+  around a tool: the deadlock or 1020 that the route retries away becomes a `500` there. Locking the records a change
+  names first is not enough then. Rows of *other* records that the change writes after its first plain read can still
+  have changed in between, for example:
+  - pivot rows it moves to another owner;
+  - positions it shifts;
+  - rows a foreign key cascade deletes.
+
+  Test such cross-record pairs through the tool, not only through the route (merge a person while someone is placed at
+  her organization: 40 of 80 calls failed on MariaDB through MCP, 0 through the route). Either lock those rows before
+  the first read, or have the outer transaction retry.
+- **Rows found only after the first locks: take them with `.skip_locked()`, not by waiting.** A change that locks
+  the records it names, then reads again which further rows it needs (the organizations a person's places moved to in
+  between), closes a circle when it waits for them: the change holding such a row typically waits for a record the
+  first one already holds (MySQL and MariaDB also take a shared lock on a parent row when a child's foreign key
+  changes). `.no_wait()` fails the statement, and on PostgreSQL that aborts the whole transaction (`25P02`), so a
+  next round would need a savepoint and an error code per driver. `.skip_locked().pluck(id)` returns what it got:
+  count the rest as not locked, read again for a fixed number of rounds, then answer a conflict (`409`) to be made
+  again. Test it deterministically: a holder keeps the first row, the change starts, the row moves, a second
+  transaction locks the new target and then waits for the person; assert the change's `409` within seconds and that
+  the second transaction gets the person. Counter-proofs: waiting instead of skipping (deadlock on MySQL/MariaDB,
+  `504`), skipped rows counted as locked. Checked against laravel-rust 0.3.0.
+- **An error raised before a tool's own error mapping reaches the MCP client as "Something went wrong".** A tool
+  that locks first and maps its domain conflicts (a stale version) to field errors only in the step that does the
+  change misses the conflict the lock itself raises: mcp-access 0.9.1 answers a raw `409` with the generic failure,
+  reports it as a server error and audits it as failed. Hold such an error from the early step, check the rights
+  (rights before input stays), then map it like the change's own (`errors.version`). Test the conflict through the
+  tool and assert the field error; a test that calls the package function directly sees the right `409` and stays
+  green. Counter-proof: return the early error unmapped.
+- **A pool that gives up first is testable.** Code that reads on a second connection outside its transaction
+  (`connection.outside_transaction()`) and treats "no connection" as "nothing read" must also treat the pool's own
+  `DatabaseError::PoolTimedOut` that way, not only its own `task::timeout`.
+  Test app: `on_the_database().with_envs([("DB_MAX_CONNECTIONS", "2")]).with_config(|config, _| { ... })` that
+  shortens `acquire_timeout` on every connection (to half a second, below the change's own limit), after adding a
+  copy of the default connection under another name (`database.add_connection("patient", default.clone())`) with the
+  usual wait. The pool counts opening a connection against `acquire_timeout` and abandons the opening at the
+  deadline, so on a loaded CI machine a brief pool fails the test's setup before it starts (`couldn't acquire a
+  connection` at `migrate:fresh`), and retrying alone doesn't help. Set the database up on the patient connection
+  (`migrate:fresh --force --database patient`), open both connections of the brief pool before the measured part
+  (begin two transactions at once, retry on `DatabaseError::PoolTimedOut`, roll back; opened, they stay in the pool),
+  and keep the brief wait only as short as the test needs. A test transaction holds one connection with a read, the
+  change holds the other. Counter-proof: `PoolTimedOut` propagated (`couldn't acquire a connection` after the brief
+  wait). On a freshly started MySQL container wait with a real query against the database, not `mysqladmin ping`:
+  the image restarts the server once after its setup, and connections opened in that window wait for the full
+  `acquire_timeout`. Checked against laravel-rust 0.3.0.
+- **Seeing which error a `500` was.** MariaDB has no `performance_schema.events_errors_summary_global_by_error`; load
+  `INSTALL SONAME 'sql_errlog'` in the throwaway container and read `sql_errors.log` (1020 per table, 1213, 1205).
+  MySQL 8.4 counts them in that `performance_schema` table. Prove that no outer test transaction is involved with
+  Postgres' statement log (`log_line_prefix='%p '`): two backend pids, and a real `BEGIN` before the lock.
+  Checked against laravel-rust 0.3.0.
 - **A retry test on SQLite never retries.** Contention there means waiting for the busy timeout, not failing, so a
   test that should prove side work (taking a rate-limit budget) happens once per retried transaction stays green
   under a mutation that takes it on every attempt. Measure first that a retry happens at all (duration, counter-proof).
@@ -430,6 +535,20 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   the test's transaction locks row B, the request locks A and waits for B, and once `pg_stat_activity` shows the wait
   the test locks A; Postgres cancels the request (`40P01`, contention), which retries. Skip the test on other drivers
   (`db::default_connection()?.driver() != db::Driver::Postgres`). Checked against laravel-rust 0.3.0.
+- **A holder that waits until the other side waits reads `pg_locks`, not `pg_stat_activity`, or clears the snapshot.**
+  Inside one transaction Postgres answers every read of `pg_stat_activity` from the snapshot taken at the first one,
+  until the transaction ends. Symptom: a holder that polls "until the other request waits for my lock" never sees the
+  waiter and runs into its own time limit, although a second `psql` shows the request waiting. Poll
+  `SELECT COUNT(*) FROM pg_locks WHERE NOT granted` (live, no snapshot), or run `SELECT pg_stat_clear_snapshot()`
+  before each poll. A race test that only sleeps before it lets go proves nothing: counter-prove it with the guard
+  removed and the competing request made 400 ms slower; it stays green, because the two never met. Require that a
+  waiter was seen (fail after a few seconds without one), so a late competitor turns the test red. Checked against
+  laravel-rust 0.3.0 on PostgreSQL 18.
+  On MySQL and MariaDB a prepared statement waiting for a row lock is missing from `innodb_trx`/`innodb_lock_waits`
+  (on MariaDB 11.8 from every lock table). Count waiters in `information_schema.processlist WHERE db = database() AND
+  id <> connection_id() AND command IN ('Query', 'Execute') AND time >= 1`. Besides the end state, a race test asserts
+  the events too: `first_or_create` swallows the unique conflict, so the end state is right even without the lock,
+  while the second "created" event shows the race (laravel-rust 0.3.0, MySQL 8.4, MariaDB 11.8).
 - **Database races are not races inside `#[laravel::test]`.** All queries of a test go over **one** database
   connection: two `db::transaction`s in `task::map(…, 2, …)` get the same `pg_backend_pid` and take twice as long as
   one (measured: 1.0 s for two `pg_sleep(0.5)`). A "two saves at once" test therefore runs them one after the other
@@ -507,6 +626,32 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   with `Deadlock found when trying to get lock`, Postgres stays green. Keep it as a probe against throwaway
   databases, not in the suite: it depends on timing and needs a database of its own. Checked against laravel-rust
   0.3.0.
+- **An ignored test without `refresh_database()` empties the contributor's database.** Such a test runs on the
+  database `DATABASE_URL` names itself, not on a copy, and typically starts with `migrate:fresh --force`. `#[ignore]`
+  is no guard: `cargo test -- --include-ignored` is a common habit, and the README tells contributors to point
+  `DATABASE_URL` at any database because the normal tests only copy it. Make the test refuse to run unless a variable
+  names **the same database** as `DATABASE_URL`, before it touches the database; a flag like `=1` is too easy to
+  leave set in a shell:
+
+  ```rust
+  pub fn given_a_database_of_its_own() {
+      let given = std::env::var("MYCRATE_CONCURRENCY").ok();
+      assert!(
+          given.is_some() && given == std::env::var("DATABASE_URL").ok(),
+          "empties the database of DATABASE_URL: runs only when MYCRATE_CONCURRENCY names the same database"
+      );
+  }
+  ```
+
+  Counter-proof: an SQLite file with a table of its own, `--include-ignored` without the variable and with `=1`; the
+  test fails and the foreign table and its rows stay. Checked against laravel-rust 0.3.0.
+- **Ignored concurrency tests run in every CI run, on every database.** Left to a script run by hand they don't run,
+  and a lock bug that only MySQL, MariaDB or SQLite show stays invisible while CI is green (the read-before-lock bug
+  above passed a full green CI on all four drivers). Give each database server in CI a second database
+  (`create database concurrency`; for SQLite a file of its own) and run
+  `MYCRATE_CONCURRENCY=$url DATABASE_URL=$url cargo test --test <suite> -- --ignored --test-threads=1` after that
+  driver's normal tests, in the CI workflow and in the script that mirrors it. Keep timing-dependent probes (a forced
+  deadlock) out; tests that assert invariants belong in.
 - **A crowd of HTTP requests in a test queues on that one connection, and the end of the queue runs into the
   handler timeout.** Every request of the crowd waits for the queries of the ones before it, and the route's default
   `Timeout` of 30 s counts that wait. Symptom: a crowd test (200 failed tokens at once, 6 queries each) green locally
@@ -515,6 +660,22 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   under test, not by the production default: give the test app a lower limit (`max_lookups_at_once(40)` instead of
   100) and send about twice as many. Don't accept `503` in the assertion and don't raise the timeout; both hide a real
   error. Counter-proof under load: several copies of the test binary at once against a throwaway Postgres.
+- **A window between two transactions of one operation is hit every time by a listener, not by chance.** Two calls
+  joined with `tokio::join!` in `#[laravel::test]` run on one connection, one after the other: a test of "what is sent
+  while the account is erased doesn't stay" stayed green over 80 rounds against the wrong order (the messages erased
+  before the sender was taken out). An event dispatched inside the first transaction runs its listener after that
+  transaction commits and before the operation goes on (also under `refresh_database()`, where the app's transaction
+  is a savepoint). Let the test app listen to it (`configure().with_events(|events, _| events.listen(async |event:
+  Event<…>| …))`), do the competing call in the listener, keep its result in a `static Mutex<Vec<…>>`, and assert it
+  (`[Some(404)]`). Counter-proof with the wrong order: red on the first run. No sleep, no test hook in the code.
+  Checked against laravel-rust 0.3.0.
+- **A probe on a real database rarely hits the window between an application's read and the lock meant to come
+  before it.** Moving an application callback (who may open, who takes part) under a lock was probed with an HTTP
+  opening joined with a membership change and its sync, 100 rounds each on PostgreSQL, MySQL, MariaDB and SQLite:
+  green with the lock, and just as green with the lock removed. The window is a few statements wide. The evidence that
+  the lock comes first is a `db::listen` order test (the lock statement's position before the first statement on the
+  application's table), counter-proved by removing the lock; the probe only shows that nothing deadlocks or fails.
+  Report it that way instead of counting the probe as proof. Checked against laravel-rust 0.3.0.
 - A green Rust race test outside the database (memory cache, throttles) is weak evidence too: the test app may run the
   second request after the first finished. Measure with `Instant` that both really read first.
 - Unique index + parallel inserts: assert the loser gets a field error, not a 500.
@@ -718,12 +879,20 @@ No real devices or accounts: Playwright (`playwright-core` with `/usr/bin/chromi
 - [ ] No assertion depends on the host (disk, memory, load); thresholds unit-tested on a built snapshot.
 - [ ] Crowd tests sized by a lowered limit, far below the 30 s handler timeout on one connection; `503` is never an
       accepted status.
+- [ ] A window between two transactions of one operation is hit by a listener on an event of the first one, with
+      the wrong order as counter-proof.
 - [ ] Database "races" in `#[laravel::test]` named as sequential; the lock itself tested via `db::listen` (start and
       end of the statement anchored, inside the writing transaction — `begin` or, since 0.3, its savepoint), with
       counter-proofs incl. `skip_locked`/`no_wait`.
 - [ ] A change that locks several rows runs in `transaction_with_attempts` when MySQL/MariaDB are supported, proven
       by a deadlock probe outside the suite with a counter-proof of one attempt; a model on its own connection is
       changed in a transaction on that connection.
+- [ ] No plain read in a transaction before its lock (a key that can't change is read before the transaction);
+      the order test allows no exception; the ignored concurrency tests run in every CI run on every driver, on a
+      database of their own that the guard variable names.
+- [ ] Concurrency tests use an account whose `may()` reads the database; several locks are taken in sorted order, with
+      a case of the same pair in opposite directions; changes inside an outer transaction (MCP) are tested for rows of
+      other records they write, since they get no retry there.
 - [ ] A count limit under a lock measured live under every isolation level its docs don't rule out (Postgres:
       REPEATABLE READ breaks an advisory lock before the count), with a counter-proof without the lock.
 - [ ] A rare failure in a test that cancels requests is checked against the test's rows first (a cancel mid-query

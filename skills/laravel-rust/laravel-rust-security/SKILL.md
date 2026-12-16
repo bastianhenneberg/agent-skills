@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-security
-description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, no lockout, per-IP budget against credential stuffing), second-factor and recovery-code storage, password checks that skip the throttle, host/IP fallbacks, hiding routes "like an unknown path", side paths that skip a verification step, password-field listeners, ending other sessions, tokens that outlive a password change through a build without the listener (security stamp), connections derived from the app's database URL (query parameters override the role), roles that open every database PUBLIC may connect to, a provisioning role that keeps the ADMIN OPTION, secrets in logs and error texts, admin tools that touch the caller's own account, look-alike names (Unicode confusables), security headers and a strict nonce CSP with Inertia/Radix/Sonner/Vite (laravel-rust-security-headers), proving "no CSP violation" and CSP reports. Use when building or reviewing login, registration, password reset, 2FA, rate limiting, access gates, API tokens and OAuth grants, admin/MCP tools that change accounts, unique names people choose from, provisioning tenant databases and roles (databases left open to PUBLIC, CREATEROLE's lasting ADMIN OPTION, secrets in SQL error texts), destructive clean-up that decides on what it read before its lock, per-tenant or read-only database connections, response headers/CSP/HSTS/CSP reports, Cargo features that leave out a listener, or anything that logs request or mail data.
+description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, lockout, credential stuffing), second-factor and recovery-code storage, one check per path (side paths, field listeners, security stamps, ending sessions), untrusted request data (host/IP fallbacks, values that follow the host, derived database connections, DNS answers), tenant and provisioning database roles and child process environments, routes hidden like an unknown path, secrets in logs and error texts, admin/MCP tools that change accounts, look-alike names, uploads, downloads of personal data, security headers and a strict nonce CSP, passkeys, Reverb channels. Use when building or reviewing sign-in, registration, reset, 2FA, rate limits, access gates, API tokens and OAuth grants, account-changing admin or MCP tools, tenant provisioning, response headers/CSP, real-time channels, or anything that logs request or mail data.
 ---
 
 # Laravel Rust: security traps
@@ -250,6 +250,22 @@ The kernel strips `forwarded`/`x-forwarded-*` from untrusted peers before any mi
 prove "no proxy". List your proxies explicitly in `trust_proxies`; versions before 0.1.6 had a security bug with
 `trust_proxies("*")` — never run those.
 
+### 4.1a The trusted-proxy list belongs to the installation, not the code
+
+**Symptom:** with the app's Docker network inside `172.16.0.0/12`, a login with `X-Forwarded-For: 6.6.6.6` stores
+`6.6.6.6` as the session IP, and 8 wrong passwords with a changing `X-Forwarded-For` all pass the 5/min `email|ip`
+throttle. The same app in a `192.168.16.0/20` network (Docker's pool once 172.17–31 are taken) stores the proxy's IP
+for every user.
+**Cause:** `trust_proxies(["127.0.0.1", "172.16.0.0/12"])` hard-coded. Everything in that range may name the client:
+other containers on the host, machines in a cloud VPC (AWS's default VPC is 172.31/16), a port Docker's userland
+proxy forwards from the gateway. When the real proxy falls outside the list, everyone shares its IP: an attacker locks
+one chosen account out with 5 tries a minute, and per-IP limits (password reset) become global. The right-to-left
+`X-Forwarded-For` walk itself is correct; only the list is wrong.
+**Rule:** read the trusted proxies per installation from the environment (e.g. `TRUSTED_PROXIES`, default
+`127.0.0.1`) with `try_trust_proxies`, so a typo is an error, not a panic. Never trust a private /12 or /8 wholesale.
+Probe every IP-keyed throttle twice: a spoofed `X-Forwarded-For` from inside the trusted range, and a real proxy
+outside it (check `sessions.ip_address`).
+
 ### 4.1b A host check against DNS rebinding works in every environment and reads the host itself
 
 **Symptom:** an endpoint that local tools reach on `localhost` (an MCP server) is meant to refuse a page on another
@@ -271,27 +287,54 @@ RFC 9110 §7.2 (one `Host`), RFC 3986 §3.2 (authority, user info).
 
 (laravel-rust-mcp-access 0.7.0 on laravel-rust 0.3.0.)
 
-### 4.1a The trusted-proxy list belongs to the installation, not the code
+### 4.1c Something that follows the request's host: only trusted hosts, one spelling, and kept per host
 
-**Symptom:** with the app's Docker network inside `172.16.0.0/12`, a login with `X-Forwarded-For: 6.6.6.6` stores
-`6.6.6.6` as the session IP, and 8 wrong passwords with a changing `X-Forwarded-For` all pass the 5/min `email|ip`
-throttle. The same app in a `192.168.16.0/20` network (Docker's pool once 172.17–31 are taken) stores the proxy's IP
-for every user.
-**Cause:** `trust_proxies(["127.0.0.1", "172.16.0.0/12"])` hard-coded. Everything in that range may name the client:
-other containers on the host, machines in a cloud VPC (AWS's default VPC is 172.31/16), a port Docker's userland
-proxy forwards from the gateway. When the real proxy falls outside the list, everyone shares its IP: an attacker locks
-one chosen account out with 5 tries a minute, and per-IP limits (password reset) become global. The right-to-left
-`X-Forwarded-For` walk itself is correct; only the list is wrong.
-**Rule:** read the trusted proxies per installation from the environment (e.g. `TRUSTED_PROXIES`, default
-`127.0.0.1`) with `try_trust_proxies`, so a typo is an error, not a panic. Never trust a private /12 or /8 wholesale.
-Probe every IP-keyed throttle twice: a spoofed `X-Forwarded-For` from inside the trusted range, and a real proxy
-outside it (check `sessions.ip_address`).
+**Symptom:** a value built from the host a request names, such as a per-tenant OAuth issuer (`iss`, the `aud` an
+assertion must name, the metadata's endpoints) or a per-host resource URL, is right for normal requests and still
+wrong at the edges: `Host: .tenants.example` passes a `*.tenants.example` pattern, one tenant gets two issuers, a
+shared cache hands one host's answer to another, or a consent started under one host is answered under another.
+**Cause:**
+- The framework's host validation accepts a leading dot and empty labels (`.tenants.example`, `a..tenants.example`),
+  and `url::Url::parse` keeps them; a suffix match on `.tenants.example` needs a non-empty label before it.
+- `Url::parse` already lowercases the host and drops the default port of the URL's *own* scheme. A unit case such as
+  `https://t.example:443` therefore never reaches your "drop the default port" branch; only a port of the *other*
+  scheme does (`http://t.example:443` when the value uses `https`, as behind a proxy that ends TLS).
+- `Host` is part of every cache's key, `X-Forwarded-Host` is not. A response marked `public` that now depends on the
+  forwarded host can be cached under the wrong one.
+- Session state kept between two requests (a pending consent) is shared across hosts when the session cookie is
+  (`SESSION_DOMAIN=.tenants.example`).
+**Standard:** RFC 8414 §2/§3.3 (one issuer, the client compares it), RFC 9207 (`iss`), RFC 7523 §3 (`aud`),
+RFC 9111 §4.1 (`Vary`).
+**Rule:**
+- Follow the host only for hosts the application names (`trust_hosts` syntax: a name, `*.x` for subdomains with a
+  non-empty label, `*` only behind a host check that already refused the rest); every other host gets `APP_URL`'s
+  value, and `APP_URL`'s own host keeps `APP_URL` as written, whatever port it names.
+- Write it one way: the scheme of `APP_URL`, lower case, one trailing dot removed, a port only when it isn't that
+  scheme's default.
+- Send `Vary: X-Forwarded-Host` on a cacheable response that depends on it.
+- Store the host-derived value with state that waits for a second request, and refuse an answer under another one
+  as expired.
+- Mutation-test each branch: test cases for `.x`, the other scheme's default port and `APP_URL`'s host on another port.
+
+(laravel-rust-oauth 0.7.0 on laravel-rust 0.3.0.)
 
 ### 4.2 `request.uri()`/`path()` return the *original* URI
 
 After a middleware rewrites `request.uri_mut()`, the router matches the new path, but `uri()`, `path()`, `url()` still
 return axum's `OriginalUri`. Path checks before routing therefore see the client's path (good against bypasses); for
 the internal path read `into_http().uri()`. Test bypasses with raw requests through `into_router().oneshot(..)`.
+
+### 4.2a A path check before routing must match every spelling the router takes
+
+**Symptom:** a middleware that hides a route at some hosts with `request.path() == "/.well-known/x"` answers `404`
+for the exact path, but `/.well-known/x/` and `/.well-known/x//` still reach the route and answer `200`.
+**Cause:** the router also takes a route with one or more trailing slashes (laravel-rust 0.3.0); `path()` is the
+client's raw path. Doubled inner slashes, other letter case, `%2F`, `;x` and dot segments don't match a route.
+**Rule:** don't compare one exact string. Decide by prefix on a normalized path (lowercase, `%2f` → `/`, empty
+segments dropped) in a **global** middleware, before routing, the session and the sign-in, so a guest gets the same
+`404` as anyone else instead of a redirect to the login. Test a table of spellings (trailing `/`, `//`, `///`,
+leading/inner `//`, `%2F`, `%252F`, case, `;x`, `/./`, `/../`, encoded letters, query) × methods (GET, HEAD, OPTIONS,
+the route's write method) and prove the guard by mutation (exact comparison instead → red).
 
 ### 4.3 The test client always sends `Sec-Fetch-Site: same-origin`
 
@@ -364,6 +407,32 @@ normalizer that upper-cases (`char::to_uppercase`), lets `ß` (→ `SS`) or `ﬃ
 12 × `ß` passes validation and the insert answers `500`. Validate the normalized value (length and allowed
 characters), or make the rule run on it. Same for `to_lowercase` on addresses (`İ` → `i̇`).
 
+**The framework's `email` rule is no printable-text rule either.** It refuses `Cc` characters only: a local part with
+U+202E (right-to-left override), U+200B (zero width space), U+FEFF or, quoted, U+2028 passes and is stored as typed.
+`a<U+202E>moc.evil@x.de` then shows as `aed.x@live.com` in every list. Refuse `Cc`, `Cf`, `Zl`, `Zp` **and**
+`Default_Ignorable_Code_Point` (icu_properties): the last catches what isn't `Cf`, such as the Hangul fillers U+3164
+and U+115F, U+034F and variation selectors; U+2800 (blank Braille) needs its own check. When you show an
+internationalized domain in Unicode, check each label twice (UTS #39): mixed scripts (`pаypal` with a Cyrillic `а`)
+and whole-script look-alikes (`раураӏ` all in Cyrillic, `ı`), whose confusables skeleton is ASCII
+(`unicode_security::skeleton`; ICU4X has no confusables data). Show either in ASCII, unless, as browsers do, the label
+is in exactly one non-Latin script that is also the TLD's (`сосо.рф`). (laravel-rust 0.3.0.)
+
+**A rule of your own skips what the framework counts as blank.** A `ValidationRule` runs on a value only when it isn't
+blank, unless `implicit()` returns `true`; and blank is a text of nothing but spaces, `\t`, `\n`, `\r`, NUL and
+`\u{b}`. A region of one NUL passes a printable-text rule and reaches the insert (Postgres: `500`). Return `true` from
+`implicit()` and let the rule itself pass a missing value. A request's strings come trimmed of NUL and spaces at both
+ends (as Laravel's `TrimStrings`), so a route test that sends `"Ada\u{0}"` passes for the wrong reason: put the
+character in the middle (`"A\u{0}da"`), and test the ends through the function that takes the input struct. A rule
+with nothing to await implements `validate` as `std::future::ready(self.check(field))`, not as an `async fn` (clippy
+`unused_async`). (laravel-rust 0.3.0.)
+
+**One rule per kind of field, the same on every way in.** One-line fields (names, street, city, a label, a function)
+refuse every `Cc`, `\r`, `\n` and `\t` included; multi-line fields (a note, an address's extra line) keep exactly
+`\r`, `\n` and `\t`; names also refuse the bidi embeddings, overrides and isolates (U+202A to U+202E, U+2066 to
+U+2069), which show a name as another; LRM/RLM stay allowed, so do Arabic and Hebrew names. Test the refusal through
+every way the input struct is reached (create and update, nested lists, a sub-resource, the MCP tool, the function)
+and the keeping of line breaks against the stored value, not only the response. (laravel-rust 0.3.0.)
+
 ### 4.7 A role that may only sign in still opens every database `PUBLIC` may connect to
 
 **Symptom:** a tenant's role is made `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`, its own database gets
@@ -396,13 +465,51 @@ ROLE tenant PASSWORD '…'`, opens every tenant's database.
 superuser. `REVOKE` removes only the creator's own grant. `REVOKE ADMIN OPTION FOR …` fails with "permission denied to
 revoke privileges granted by role postgres", and `createrole_self_grant` changes nothing. Without the ADMIN OPTION the
 role couldn't drop or alter the role either, so clean-up needs it.
-**Rule:** treat the provisioning credentials like a superuser's. Give them only to the console and the central worker,
-never to the web process or a tenant's process (`remove_env` when starting one), and say so in the docs. Giving the
-role up after use only prevents opening a tenant's database by accident; don't call it a boundary. Reviewing:
+**Rule:** treat the provisioning credentials like a superuser's. Give them only to the process that makes tenants (a
+console command, a central worker), never to the web process or a tenant's process, and say so in the docs. Giving the
+role up after use only prevents opening a tenant's database by accident; don't call it a boundary.
+
+**Trap — `remove_env` isn't enough while the variable is in `.env`:** `Env::from_process` reads `.env` from the
+working directory and fills in every variable the process doesn't have. A child started with `.remove_env(VAR)` in the
+app's folder reads the variable straight back from `.env` (seen with strace: the child's `execve` has no `VAR`, its
+`read` of `.env` has it). So:
+- Keep such a secret out of `.env`: a file only root reads (`/etc/<app>/provision.env`, 0600), handed by a small sudo
+  wrapper to the one command that needs it (`exec runuser -u <app> -- ./app tenants:create "$@"`, no shell), or as a
+  systemd `EnvironmentFile=` of that one service.
+- Make the child refuse to boot when it sees the variable anyway, naming the variable, never its value.
+- Processes of the same user can read each other's `/proc/<pid>/environ`; `ProtectProc=invisible` hides only other
+  users' processes. Give each service its own PID namespace (`PrivatePIDs=yes`, systemd 257+): the program runs as
+  PID 1 there, so it must handle SIGTERM and reap its children (a laravel-rust 0.3 binary does: restart in ~80 ms, no
+  zombies). The console command and its own children still share one namespace and user.
+- **`PR_SET_DUMPABLE` doesn't survive `exec`.** A holder of a secret that hides its own `environ` with it gives the
+  secret away to every program it starts: `exec` makes the child dumpable again, and `laravel::process::Process`
+  passes the whole environment on (seen: `pg_dump` started while a tenant was deleted carried the provisioning URL
+  with its password). Start helper programs with `.without_inheriting_env()` and an allowlist (`PATH`, `HOME`,
+  `LANG`, `LC_ALL`, `LC_MESSAGES`) plus what the program needs (`PGPASSWORD`); a program that counts as the app itself
+  (its process for one tenant) gets at least `.remove_env(VAR)`, with the variable kept out of `.env` (see the trap
+  above). Test with a fake program first in `PATH` that writes
+  its environment to a file and then `exec`s the real one, and assert the file exists: without that, the test passes
+  because the fake never ran. `.quietly()` also empties `error_output()`, so a failure reads "pg_dump failed: " with
+  no reason; keep the error output for the message (laravel-rust 0.3.0).
+
+Reviewing:
 `SELECT r.rolname, m.admin_option, g.rolname AS grantor FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid
 JOIN pg_roles g ON g.oid = m.grantor WHERE m.member = 'provisioner'::regrole`.
 
 (PostgreSQL 16–18.)
+
+### 4.9 A DNS answer is data from outside: check each record's name
+
+**Symptom:** a domain proof by TXT record (`_verify.<host>` holds a token) counts although the token stands under
+another name in the answer. A counter-proof without the app's own name check stayed green, so "the resolver filters"
+looked proven.
+**Cause:** hickory-resolver (0.26.4) returns the server's whole message as soon as it holds one record of the asked
+name and type and no CNAME was followed ("return complete message to preserve all sections"); `Lookup::answers()`
+then carries records of other names too. It filters only when no record of the asked name is in the answer, which is
+exactly the case a simple probe builds.
+**Rule:** match `record.name()` against the asked name, or the target of a CNAME from the same answer, before reading
+the data. Test with a test name server that answers the asked name with some TXT **and** the token under a foreign
+name; a counter-proof proves something only if its case builds the dangerous state. (laravel-rust 0.3.0.)
 
 ## 5. "Like a path that doesn't exist"
 
@@ -457,7 +564,8 @@ real routes (a prefetch mark, a different method set, a rewrite). Rules:
 - Whatever you change for routes you hide must be undone when you reject: a path only the app's fallback takes is
   remembered with its full URL including the query (`full_url()`, not `url()`), unless the client itself sent ajax/prefetch.
 - Decide "is this one of my routes" from **the same table the router registers**, compared the way the router
-  compares (exact path, no trailing-slash folding). Two path rules — one for routing, one for marking — drift:
+  compares: in laravel-rust 0.3.0 a route also answers with trailing slashes (§4.2a), so check the router
+  you have rather than assume. Two path rules — one for routing, one for marking — drift:
   `/_tool/` counted as the panel for marking while the router took only `/_tool`, so the request fell to the
   app's fallback marked but un-rejected.
 
@@ -503,6 +611,9 @@ foreign id for the same answer. Checked against laravel-rust 0.3.0.
   only your own `warn!` leaves it out. Prove it with a test that installs a `tracing_subscriber` at `DEBUG` around
   the call and asserts the path is absent; counter-proof: without `.redact_url()` it turns red (laravel-rust 0.3.0,
   laravel-rust-client 0.3.0).
+- **A value type for personal data doesn't derive `Debug`.** `#[derive(Debug)]` on an email address or phone number
+  type prints it whole wherever `{:?}` reaches a log, an error chain or a failed `assert_eq!` in CI output. Write a
+  masked `Debug` (`EmailAddress("t…@example.com")`, `PhoneNumber("+49…78")`) and test its output (laravel-rust 0.3.0).
 - **The framework's database error names the statement.** Its text ends in `(Connection: …, Driver: PostgreSQL,
   SQL: <statement>)`, and that text reaches the log, the console and a job's failure. A statement that carries a
   secret inline (a role's password in `CREATE ROLE … PASSWORD '…'`, which can't be bound) leaks with it. Report only
@@ -510,6 +621,22 @@ foreign id for the same answer. Checked against laravel-rust 0.3.0.
   only as a SCRAM verifier (`postgres_protocol::password::scram_sha_256`), never in clear: a server with
   `log_statement = ddl` keeps the statement too. Test it: make the statement fail (a role of that name exists) and
   assert the output contains neither `SCRAM-SHA-256` nor `CREATE ROLE` (laravel-rust 0.3.0).
+- **A `4xx` message shown outside HTTP is the renderer's, never `error.chain().last()`.** A tool returned
+  `Error::new(403, Refusal(io_err))`: `Refusal` reads "You may not export this.", but the MCP client read "connection
+  to 10.0.0.5:5432 refused", because the last link of the chain is the innermost cause, the most technical one. The
+  framework's renderer shows for a `4xx` the message of the error that set the status (`#[status]`/`Errors::status`)
+  or the error itself without its `.context()`, never its causes. Whoever shows an error to a JSON-RPC client, a job's
+  log or a WebSocket rebuilds that: the status-setting error, without context and causes; laravel-rust-mcp-access 0.10
+  does it for tools. Test three cases: `.context(..)` with a path, a `source()` with an address, and a `#[status]`
+  error behind an anyhow context (laravel-rust 0.3.0).
+- **Masking `writeOnly` fields walks the whole schema.** A `#[serde(skip_serializing)]` field (schemars writes
+  `writeOnly: true`) in a nested argument or in the values of a `BTreeMap<String, T>` was logged in clear: only the
+  top level's `properties` was checked, while `schema::<T>()` inlines nested types, puts maps under
+  `additionalProperties` and recursive types behind `$ref`. Walk the schema along the value: `properties`, else
+  `additionalProperties` and `patternProperties` (when unsure, mask), `items`/`prefixItems`, `anyOf`/`oneOf`/`allOf`,
+  `$ref` (bounded depth); compare secret names without regard to case, as the shared list does. With
+  laravel-rust-mcp-access 0.10, name a tool's secret arguments in `Tool::secret_arguments`; test a nested field, a
+  map value and a `$ref`.
 
 ## 7. Admin and API tools that change accounts
 
@@ -654,6 +781,24 @@ token read the other super admins' entries in the audit log.
 apply the same narrowing, or have the package pass the request. Test with the narrowed token of a privileged
 account, not only with an unprivileged one. Checked against laravel-rust 0.3.0, laravel-rust-audit 0.9.2 and
 laravel-rust-api-tokens 0.6.2.
+**Since laravel-rust-audit 0.10** the audit passes the token: `AuditHolder::hidden_through(&ApiToken)` is required
+and names what a client with that token doesn't see on top of `hidden_in_audit`, which the tools still apply
+themselves; from 0.10.1 whole kinds go into `hidden_kinds_through` (`Kind::of::<Model>()`) instead of a list of
+record ids. Answer `hidden_through` from the token's narrowing, not `Ok(Vec::new())` by habit, and keep the
+`current_token()` rule for every other package hook that gets only the account.
+
+### 7.7 Answers to a change can show the record to someone who may not read it
+
+**Symptom:** abilities are separate (view, create, update, delete, merge), and an account without view still reads any
+record: a delete with a wrong version answers `409` with the record as it is now, a merge reads the other record by an
+id from the body the same way, a successful update returns the whole record, and "possible duplicates" on create
+name who already has an email address.
+**Cause:** the route checks only its own ability, but its answers (a conflict's `current`, the changed record,
+duplicate hints) are reads.
+**Rule:** every route whose answer carries record data needs the read ability too: put the view check on the route
+group and each route's own ability on top, and say so where the abilities are documented. Test it with an account
+that has every ability but view: every route `403`, and no answer contains a field of the record. Checked against
+laravel-rust 0.3.0.
 
 ## 8. Uploads
 
@@ -695,6 +840,15 @@ is still sending. curl waits on `Expect: 100-continue` and never notices; Chrome
 status, and Inertia calls neither `onSuccess` nor `onError`. Rule: count uploads in the handler, after `Valid<T>` has
 read the body (bounded by `LimitUploads`, 16 MB by default, and the field's `max_kilobytes`) and before the expensive
 work. Reproduce upload error paths in a real browser, never only with curl (laravel-rust 0.3.0).
+
+**A voice recording from a browser is a "video" by its bytes.** Symptom: a recording made with `MediaRecorder` is
+refused as "not a sound" although it plays. Cause: content sniffing (`infer` 0.19, and every sniffer that reads the
+container) types the container, not the codec: Chrome's `audio/webm;codecs=opus` is a WebM container and comes back
+`video/webm`, Safari's `audio/mp4` comes back `video/mp4`; only a bare Ogg stream reads as `audio/opus`/`audio/ogg`.
+Rule: an allow-list for recordings names the containers browsers write (`video/webm`, `video/mp4`, `audio/m4a`,
+`audio/aac`, `audio/ogg`, `audio/opus`, `audio/mpeg`, `audio/x-wav`), still typed from the bytes, never from the
+browser's `Content-Type`; prove it with a real recording from a browser (Chrome with
+`--use-fake-device-for-media-stream`), not with a file you made by hand.
 
 ## 9. Response headers and a strict CSP
 
@@ -814,6 +968,24 @@ Without it, admin lists and token overviews may stay in the browser or a shared 
 `NoStore` puts it on every `web` response that sets no `Cache-Control` of its own (redirects included, as they may
 carry a flashed secret); static files under `/build` stay cacheable. Test a page, a redirect and a guest 404.
 
+### 9.8 A download of personal data: type, name, cache, and the format's own rules
+
+An export (GDPR access, vCard, JSON) is a `Download` with headers you set yourself:
+- `Content-Type` exactly as the format's RFC registers it. Read its IANA section, not a draft or a sister format:
+  JSContact (RFC 9553, section 3.1) is `application/jscontact+json` with only an optional `version`; a `;type=card`
+  copied from JSCalendar is wrong. vCard (RFC 6350, section 10.1) is `text/vcard`.
+- `Content-Disposition: attachment` with a file name made of the record's key alone, so no name lands in a header, a
+  proxy log or the download history.
+- `Cache-Control: no-store`.
+- `X-Content-Type-Options: nosniff` on the route itself only matters where an app removes `SecurityHeaders`; a feature
+  test sees the global header anyway, so only a test app without that middleware proves the route's.
+
+A text format with line rules (vCard: CRLF, folding at 75 octets) breaks on the console: `console.line()` adds its own
+`\n`, so `console.line(text.trim_end())` ends the last line in a bare `\n`. Strip only the final `\n`
+(`strip_suffix('\n')`) and keep the `\r`. Prove such a writer with hostile input in every text field (CR, LF, NEL,
+U+2028, NUL, escapes, bidi, a 4-octet character at a fold) against a second parser, and count `BEGIN:` lines: exactly
+one. (laravel-rust 0.3.0.)
+
 ## 10. Passkeys (WebAuthn, webauthn-rs 0.6)
 
 Checked with **webauthn-rs 0.6.2** and laravel-rust-authentication 0.4.0.
@@ -851,6 +1023,32 @@ Checked with **webauthn-rs 0.6.2** and laravel-rust-authentication 0.4.0.
 - `none` attestation, user verification `required`, RP ID and origin only from `APP_URL` (HTTPS with a domain name,
   localhost while developing); refuse switching passkeys on when `APP_URL` can't have them.
 
+## 11. Real-time channels (Reverb)
+
+### 11.1 Reverb checks who may listen only when a page subscribes
+
+Symptom: a member removed from a group still sees its new messages on a page that stayed open; after a reload they
+don't. Cause: the channel authorization (`channel.private(...)`, answered at `POST /broadcasting/auth`) runs once per
+subscription; Reverb has no way to end one subscription from the server (`terminate_connections` closes only connections with a presence `user_id`; a page that never joins a presence channel escapes it), so a shared channel such as
+`private-chat.conversations.{id}` keeps delivering to everyone who subscribed while they were allowed. Rule: when
+membership can end, don't give the group a channel. Read the recipients after the change's own lock and broadcast to
+each one's own channel (`private-….person.{id}`): who left before the change isn't among them, however long their page
+stays open. Keep the recipients in a `#[event(skip)]` field and return their channels from `broadcast_on`; the
+framework splits more than 100 channels into several API calls. Cost measured on one node: 300 recipients, 20
+messages/s, p99 8 ms instead of 5 ms, Reverb under 10 % of one core, nothing lost. Prove it live: one page subscribed
+through the app's real auth route, removed, then every kind of event sent; it must hear nothing more. What still
+outlives a lost right is the person's own channel and any presence channel, until they reconnect.
+
+### 11.2 Client events are on by default; switch them off
+
+Symptom: none in the app; any subscriber can send `client-*` events to everyone else on a private or presence channel
+(a fake "typing" or a fake message), past the server's rights, throttle and audit log. Cause: Reverb's
+`REVERB_APP_ACCEPT_CLIENT_EVENTS_FROM` defaults to `members`. Rule: an app that sends everything through its own routes
+runs Reverb with `REVERB_APP_ACCEPT_CLIENT_EVENTS_FROM=none` (Reverb then answers a client event with code 4301 "The
+app does not have client messaging enabled." and passes nothing on), names it in its README and its deploy recipe, and
+has a check that sends one client event and expects 4301. "Typing" goes through a throttled route that broadcasts with
+the member the session names.
+
 ## Review checklist
 
 - [ ] Every throttle around a slow check uses `attempt` before the check; a parallel test proves it.
@@ -885,7 +1083,16 @@ Checked with **webauthn-rs 0.6.2** and laravel-rust-authentication 0.4.0.
       `.redact_url()`.
 - [ ] Account-changing tools refuse the caller's own password/e-mail; policy before validation.
 - [ ] Powers a token narrows also apply in package hooks that receive only the account (viewer/policy traits): they
-      ask `current_token()`; probed with the narrowed token of a privileged account.
+      ask `current_token()`; the audit's `hidden_through`/`hidden_kinds_through` answer from the token; probed with
+      the narrowed token of a privileged account.
+- [ ] A refusal shown outside HTTP carries the status-setting error's message only, no causes or context;
+      `writeOnly`/secret arguments masked at every depth of the schema.
+- [ ] Records from a DNS answer (or another resolver) checked by name against the asked one; tested with a mixed
+      answer.
+- [ ] Every program a holder of a secret starts gets its environment from an allowlist (or at least without the
+      secret); `PR_SET_DUMPABLE` doesn't survive `exec`; the test proves the fake program ran.
+- [ ] Routes whose answers carry a record (409 `current`, the changed record, duplicate hints) also need the read
+      ability; probed with an account that has every ability but view.
 - [ ] Routes that hide records: policy before the rules (authorize hook on the input type, or `request.validate()`
       after `authorize`), probed with invalid input against a missing id.
 - [ ] Names people pick from a list (roles, teams, tenants) compared by UTS #39 skeleton, under a lock.
@@ -900,11 +1107,19 @@ Checked with **webauthn-rs 0.6.2** and laravel-rust-authentication 0.4.0.
       resets it; handle bound to the account; throttle per credential id and per place; signature checked before
       account-state logging; removal forgets remembered browsers; last-factor rule under a row lock.
 - [ ] Every free-text field carries the printable-text rule, also beside a format rule; tests send NUL and U+202E.
+- [ ] A download of personal data: registered media type, key-only file name, `no-store`, `nosniff`.
 - [ ] Length rules check the normalized value that is stored, not the typed one.
 - [ ] Image uploads: decoding bounded in parallel (semaphore, permit moved into the blocking task), throttled per
       account, service has `MemoryMax=`.
 - [ ] Tenant and provisioning roles: the central database, `postgres` and `template1` closed to `PUBLIC`, and
-      checked by the code before a tenant is made; the provisioning URL guarded like a superuser's.
+      checked by the code before a tenant is made; the provisioning URL guarded like a superuser's: never in `.env`
+      (a child reads it back despite `remove_env`), a tenant's process refuses to boot when it sees it.
 - [ ] No secret inline in a statement whose text reaches an error; only `DatabaseError` words reported.
 - [ ] A clean-up that destroys decides on what it read after its lock, in the lock's transaction.
+- [ ] Recording uploads allow the containers browsers write (WebM/MP4 sniff as `video/*`), proven with a real recording.
+- [ ] No shared real-time channel for a group whose membership can end: broadcast to each member's own channel, the
+      recipients read after the change's lock; a live test proves a removed member hears nothing more.
+- [ ] Reverb runs with `REVERB_APP_ACCEPT_CLIENT_EVENTS_FROM=none` unless the app needs client events.
+- [ ] A value that follows the request's host: trusted hosts only, one spelling, `Vary: X-Forwarded-Host` when
+      cached, kept with state that waits for a second request.
 - [ ] Code readable for people: domain names, short steps, framework forms, comments only for the why.
