@@ -42,7 +42,7 @@ installing. These are plain Markdown, no scripts.
 | [`laravel-rust-testing`](skills/laravel-rust/laravel-rust-testing/SKILL.md) | Writing or reviewing Rust and frontend tests, deciding whether a check proves anything, E2E evidence. |
 | [`laravel-rust-inertia`](skills/laravel-rust/laravel-rust-inertia/SKILL.md) | Pages, forms, toasts, shared props, layouts, lazy parts and error boundaries, typed page props, shadcn/Tailwind and the frontend build. |
 | [`laravel-rust-packages`](skills/laravel-rust/laravel-rust-packages/SKILL.md) | Building, splitting out or reviewing a Laravel Rust package: core, optional Inertia UI, one feature flag, routes, MCP tools, hooks the app answers. |
-| [`laravel-rust-package-releasing`](skills/laravel-rust/laravel-rust-package-releasing/SKILL.md) | A package's tests and CI, repository layout, README outline, versions and semver, CHANGELOG, publishing to crates.io. |
+| [`laravel-rust-package-releasing`](skills/laravel-rust/laravel-rust-package-releasing/SKILL.md) | A package's tests and CI, repository layout, README outline, versions and semver, CHANGELOG, publishing to crates.io, or by git tag (product packages). |
 
 Each skill only adds what the framework's own skills don't say, and names where they are wrong for us (for example
 `i64` ids instead of the starter's `u64`, `rate_limit::attempt` before a slow check instead of the docs' `check`/`hit`).

@@ -6,8 +6,8 @@ description: The one pattern every Laravel for Rust package of ours follows — 
 # Laravel Rust Packages: one pattern for all
 
 Checked against **laravel-rust 0.3.0** and the packages as published on 2026-12-16 (support 0.1.2, permissions 0.8.0,
-wayfinder 0.3.5, localization 0.6.0, security-headers 0.3.0, devtools 0.6.2, api-tokens 0.6.3, authentication 0.16.0,
-mcp-access 0.10.0, oauth 0.7.0, audit 0.10.1, monitor 0.10.0, multi-tenant 0.2.0).
+wayfinder 0.3.5, localization 0.6.0, security-headers 0.3.0, devtools 0.6.3, api-tokens 0.6.3, authentication 0.16.0,
+mcp-access 0.10.1, oauth 0.7.0, audit 0.10.1, monitor 0.10.1, multi-tenant 0.2.1).
 Whoever knows one of our packages knows all of them: one line, no mixed ways. A deviation needs a reason and the
 maintainer's yes, and is written down here. How a package is tested in CI, laid out as a repository, versioned and
 published is the companion skill `laravel-rust-package-releasing`; load it as well before a release.

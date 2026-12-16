@@ -807,6 +807,24 @@ group and each route's own ability on top, and say so where the abilities are do
 that has every ability but view: every route `403`, and no answer contains a field of the record. Checked against
 laravel-rust 0.3.0.
 
+### 7.8 A security log entry written after its change's transaction lets the change through unseen
+
+**Symptom:** an administrator moves an account to another address (or the owner moves it without a confirmation
+link); the security log can't write (full disk, lost connection) and the answer is `500`, yet the account signs in
+with the new address and the log shows nothing: exactly the silent move the entry exists to prevent (OWASP ASVS
+6.3.7).
+**Cause:** the action saves the change in its own `db::transaction` and returns; the entry is written afterwards, by
+the handler or an "announce" step that also sends the mail. Its failure can't roll back what was already committed.
+**Rule:** an entry whose purpose is to make a change visible goes into the transaction that saves the change, so a
+change the log can't record doesn't happen. Mail and notifications about it go out after the commit. Every path that
+makes the change needs this, not only the main one (admin form, own change without a link, change through a link).
+Settle what the entry needs before the transaction opens: the confirmation that names who made the change (the
+sudo of the person in the browser) is checked and refused there, so nothing is written for a change that may not
+happen, and the mail after the commit names the same person.
+Test each path with a trigger that refuses inserts into the log table
+(`CREATE TRIGGER … BEFORE INSERT … EXECUTE FUNCTION refuse()`): error answer, no success toast, record unchanged,
+no log or audit entry, no mail; and prove the test red against the old order. Checked against laravel-rust 0.3.0.
+
 ## 8. Uploads
 
 `image::resize_to_fill(256, 256)` on a 500×1 PNG scales to 128 000×256 first: a 132-byte upload burns 12 s CPU and GBs
@@ -1123,6 +1141,7 @@ the member the session names.
       (a child reads it back despite `remove_env`), a tenant's process refuses to boot when it sees it.
 - [ ] No secret inline in a statement whose text reaches an error; only `DatabaseError` words reported.
 - [ ] A clean-up that destroys decides on what it read after its lock, in the lock's transaction.
+- [ ] A security log entry that makes a change visible is written in the change's transaction, on every path.
 - [ ] Recording uploads allow the containers browsers write (WebM/MP4 sniff as `video/*`), proven with a real recording.
 - [ ] No shared real-time channel for a group whose membership can end: broadcast to each member's own channel, the
       recipients read after the change's lock; a live test proves a removed member hears nothing more.

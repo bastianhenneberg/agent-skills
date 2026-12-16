@@ -97,6 +97,11 @@ The most common failure in our reviews was not a bug in code but a test that sta
 - **Assert the message the user sees, whole:** a check for a word you expect in it ("Sekunde") breaks on the real
   text ("… in 12 s …") or, worse, passes on an unrelated message that happens to contain the word. Read the field
   error from `response.session("errors")` or `assert_invalid_messages` and compare the full sentence in each language.
+- **An error code shared by several causes proves nothing alone.** JSON-RPC `-32602` (invalid params) is what an MCP
+  server answers both for a tool it doesn't know or the token may not see ("Unknown tool: …") and for malformed
+  arguments (`"arguments": null` → "invalid type: null"). A probe "null arguments are refused before the tool lookup"
+  that only compared the code stayed green on the old versions, where the call reached the lookup. Assert the message
+  too, and pick a tool the token may call. Checked with laravel-rust-mcp-access 0.10.1 and rmcp 3.15.
 - **A boundary needs a case on the boundary:** "kept for 365 days" tested at ±1 minute survives `lt` → `le`. Freeze
   time and add the entry exactly at the cut-off when the edge matters.
 - **A test that guards configuration must run the path that reads it**: the app opens its DB connection only
@@ -701,6 +706,16 @@ multi-thread runtime. Check under a global subscriber before reporting "span nev
   `tracing::subscriber::set_default` with `tracing_subscriber::fmt().with_writer(..)` into an
   `Arc<Mutex<Vec<u8>>>` sees everything the request logs there. `tracing-subscriber` already comes with the
   framework; add it as a dev-dependency with the features `fmt` and `std`.
+- **A `set_default` capture misses what a parallel test reached first.** Symptom: a log assertion fails now and then
+  on CI (more on slower jobs), the captured text holds the test's other lines but not one span or event, and it is
+  always green alone. Cause (tracing-core 0.1.36): while at most one dispatcher is registered, a callsite asks only the
+  default of the thread that reaches it first and caches that answer for every thread. A test thread without a capture
+  answers "never", so the shared callsite (the HTTP client's span, `laravel::db`, a `warn!` in the package) stays off
+  for the capture too. Not a thread hop: the test runtime is current-thread. Rule: install once (`std::sync::Once`) a
+  global subscriber that enables nothing but returns `Interest::sometimes()` from `register_callsite`, then
+  `set_default` the capture; every thread decides for itself again. Prove it with a test whose own `info!` is reached
+  first on a spawned thread: red without the global, green with it. Assertions that something is *absent* from such a
+  capture pass vacuously under this trap; keep a positive anchor in the same capture.
 - **A secret in an outgoing URL stays out of the logs only with `.redact_url()`, and only a span capture proves it.**
   The HTTP client names the URL in its span (`url`, `url.full`) and in a debug line after the response. Under
   `client::fake()` the debug line isn't written, and `fmt()` prints a span's fields only with an event inside it, so a

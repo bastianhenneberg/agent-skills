@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-package-releasing
-description: Tests, CI, repository and release of a Laravel for Rust package of ours — test helpers and stand-ins a package needs, the database driver and anchored include patterns for cargo doc/package, cargo-semver-checks and what it misses, when a change is a patch, a minor or breaking, one repository layout, one Cargo.toml, one CI, one README outline, CHANGELOG and Upgrading, publishing and comparing .crate hashes, moving a package out of an app. Use when setting up or changing a package's tests, repository or CI, writing its README or CHANGELOG, choosing a version, publishing, or reviewing a release. The package's design (core, UI, flag, routes, MCP tools, app hooks) is laravel-rust-packages; load that one for code.
+description: Tests, CI, repository and release of a Laravel for Rust package of ours — test helpers and stand-ins a package needs, the database driver and anchored include patterns for cargo doc/package, cargo-semver-checks and what it misses, when a change is a patch, a minor or breaking, one repository layout, one Cargo.toml, one CI, one README outline, CHANGELOG and Upgrading, publishing and comparing .crate hashes, product packages released by git tag, moving a package out of an app. Use when setting up or changing a package's tests, repository or CI, writing its README or CHANGELOG, choosing a version, publishing, or reviewing a release. The package's design (core, UI, flag, routes, MCP tools, app hooks) is laravel-rust-packages; load that one for code.
 ---
 
 # Laravel Rust Packages: tests, CI and releasing
@@ -206,7 +206,9 @@ CHANGELOG.md  LICENSE           Keep a Changelog; MIT
 SECURITY.md                     private reporting via GitHub, latest 0.x minor gets fixes; repo only, not in the crate
 rustfmt.toml  clippy.toml  deny.toml  .gitignore (/target, /node_modules)
 scripts/rust-like-ci.sh         CI's Rust jobs with the pinned Rust, in Docker (with its own Postgres when needed)
-scripts/deny-like-ci.sh         the Dependencies job locally; scripts/check-spelling.sh  American spelling
+scripts/deny-like-ci.sh         the Dependencies job locally
+scripts/check-spelling.sh       American spelling; scripts/spelling-exceptions  what it may skip, each with its reason
+docs/readme-examples.md  docs/doctests/   the README's examples with their frames (§3 README outline)
 .github/rust-version            the Rust CI checks with (e.g. 1.100.1)
 .github/workflows/ci.yml  .github/workflows/rust-version.yml  .github/dependabot.yml
 AGENTS.md  CLAUDE.md (@AGENTS.md)  .agents/skills/
@@ -247,7 +249,8 @@ keywords = ["laravel", "<up to four more>"]  # at most five, lowercase, each at 
 categories = ["web-programming"]            # only slugs from crates.io/category_slugs
 include = [                                 # anchored with / (§1)
     "/src/**", "/database/**", "/resources/lang/**", "/resources/js/pages/vendor/**", "/resources/js/vendor/**",
-    "/build.rs", "/Cargo.toml", "/README.md", "/LICENSE", "/CHANGELOG.md",
+    "/build.rs", "/Cargo.toml", "/README.md", "/docs/readme-examples.md", "/docs/doctests/**", "/LICENSE",
+    "/CHANGELOG.md",
 ]
 
 [package.metadata.docs.rs]
@@ -278,7 +281,7 @@ weekly). Jobs:
 | **laravel-rust minimum** | `cargo update -p laravel-rust --precise <minimum from Cargo.toml>`, then clippy and tests |
 | **Rust (stable)** | clippy and tests on the newest stable, `continue-on-error`, a warning instead of red |
 | **MSRV** | `cargo check --all-targets --all-features --locked` on `rust-version` |
-| **Dependencies** | `cargo-deny-action` (`rust-version` set, its image's own Rust is too old); `cargo shear --deny-warnings --locked` (installed by pinned version, `ignored-paths` for migrations, trybuild cases and doctest frames it reports, never a pattern that matches nothing); `scripts/check-spelling.sh` (American spelling outside the CHANGELOG's old entries) |
+| **Dependencies** | `cargo-deny-action` (`rust-version` set, its image's own Rust is too old); `cargo shear --deny-warnings --locked` (installed by pinned version, `ignored-paths` for migrations, trybuild cases and doctest frames it reports, never a pattern that matches nothing); `scripts/check-spelling.sh` (American spelling; the same script in every package, see "Typical mistakes") |
 | **Frontend** (with a UI) | Node 24; `npm ci`, `npm audit`, `npm run types:check` (tsc), `npm run check` (vite-plus: oxfmt, oxlint type-aware), `npm test` (Vitest, happy-dom), against the shadcn stand-ins (§1) |
 
 Tests that need a database bring a Postgres service in every job that runs them
@@ -330,8 +333,16 @@ of 732 lines of them). Keep the README's blocks as plain ```` ```rust ```` code 
 copies in `docs/readme-examples.md`, which the crate compiles with
 `#[doc = include_str!("../docs/readme-examples.md")] #[cfg(doctest)] struct ReadmeExamples;`. A frame every example
 shares (the app's `User` model) is one file, `docs/doctests/user.rs`, pulled in with a single hidden line
-`# include!(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/doctests/user.rs"));`, in `src/` doc comments too. Put
-`/docs/**` into `include`. Add `docs/doctests/*.rs` to cargo-shear's `ignored-paths` only when `cargo shear` reports a
+`# mod user { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/doctests/user.rs")); }` and `# use user::User;`, in
+`src/` doc comments too: rustdoc wraps an example with a statement in `fn main`, where a bare `include!` of a file of
+items fails (`non-statement macro in statement position: include`, `expected expression, found keyword pub`), and a
+module may stand in a function body. Add a hidden `# fn main() {}` only to an example made of items alone; next to an
+expression at the top level (`# laravel::Application::configure()…`) rustdoc warns `the main function of this doctest
+won't be run as it contains expressions at the top level`, and points at the file's last line, not at that example.
+Put `"/docs/readme-examples.md"` and `"/docs/doctests/**"` into `include`. In a workspace package (devtools) both
+belong in the crate's folder, next to its `Cargo.toml`: `include` can't reach the repository root, and a holder that
+reads `../../../docs/readme-examples.md` builds in the repository but not from the published crate. Add
+`docs/doctests/*.rs` to cargo-shear's `ignored-paths` only when `cargo shear` reports a
 file there (a frame that only another frame includes, such as an `account.rs` that includes `user.rs`): with
 `--deny-warnings`, cargo-shear 1.14.1 also fails on a pattern that matches nothing (`redundant ignored paths
 pattern`). Run the pinned shear after every change to that list; `scripts/rust-like-ci.sh` doesn't run it. A test (`tests/readme.rs`)
@@ -366,6 +377,14 @@ found before the publish). Check it the way a packager would: unpack the `.crate
   the packages that require this one. `cargo semver-checks` sees none of this (235/235 green for two such raises,
   0.52); grep `src/` for the dependency's paths and read which ones stand in `pub` items. Checked with
   laravel-rust 0.3.
+- **A dependency's own release that refuses more** (rmcp 3.13 answering a tool call with `"arguments": null`
+  by -32602, where 3.12 let it through to the tool's rules): the package refuses nothing of its own, and everyone on
+  the package's current version gets it from `cargo update` within the requirement already. Raise the requirement to
+  that version, so every lock answers alike, in a **patch** with an Upgrading note naming the new answer; a minor
+  would only make every dependent package follow for something upstream already does. Before deciding, probe the
+  answers on the old and the newest version (crates.io may have several newer ones than the pull request names),
+  check that the refusal comes before any authorization or lookup and tells nothing, and test the new answer with a
+  counter-proof on a lock with the old version (laravel-rust 0.3.0, mcp-access 0.10.1).
 - `CHANGELOG.md` in the Keep a Changelog format: one section per version with its date, `Added` / `Changed` /
   `Fixed` / `Removed`; a breaking change says what an app does about it. The first release says where the package
   comes from (it grew inside an application, or the crate it was taken over from).
@@ -454,6 +473,21 @@ A release on crates.io is final; a mistake is fixed by a new version and, when i
   and `wayfinder:generate --check` in the app's CI fails when the checked-in files don't match the routes.
 - **Switch:** none (packages §3).
 
+### Product packages: released by git tag, never on crates.io
+
+A product package (a feature of one product, such as chat, contacts or meetings, built on our packages) differs from
+the framework packages above in one way: it never goes to crates.io. Its repository is public on GitHub, its version
+is the git tag `vX.Y.Z` on a commit whose CI is green, and the app depends on it with `git = "…", tag = "vX.Y.Z"`.
+Everything else (layout, lints, README outline, CHANGELOG, semver, reviews) is as above.
+- **No `cargo package` and no publish step** once it depends on another product package by git tag: `cargo package`
+  refuses with `all dependencies must have a version requirement specified when packaging. dependency
+  laravel-rust-<other> does not specify a version`. A CI copied from a crates.io package (the Rust job,
+  `rust-like-ci.sh`) has that step; remove it and say why in a comment there and in `AGENTS.md`. The clean `--locked` build of CI at the
+  tagged commit covers what an app builds from the tag. Run `cargo package --locked` once locally when setting the CI
+  up: it fails at once, not at the end of a full run.
+- Tag only after the release commit is green in CI and passed review; a tag that moves later changes what apps build.
+  A fix is a new tag, never a moved one.
+
 ## Typical mistakes
 
 - Unanchored `include` patterns → `cargo package` trips over `node_modules/*/README.md`.
@@ -518,6 +552,25 @@ A release on crates.io is final; a mistake is fixed by a new version and, when i
 - A removed name in British spelling (`labelled`) still named in the README or the docs → `check-spelling.sh` fails
   the Dependencies job, although the name is gone from the code. Outside the CHANGELOG's old entries call it "the old
   alias" (laravel-rust-audit 0.10.0).
+- A default exception written as a prefix (`/_devtools*` for another package's routes) → the monitor compares route
+  *patterns*, not paths, so the prefix also hid an app's own routes such as `/_devtools_reports/{report}`. A default
+  exception names exactly the patterns the other package registers (`/_devtools-routes`, `/_devtools-routes/*`), and
+  its tests check what it must **not** match (`/_devtoolsx`, `/_devtools_reports/{report}`) next to what it must
+  (laravel-rust-monitor 0.10.1).
+- A CI check that reads its exceptions file as code → a pull request that changes only that file switches the job
+  off or runs code in it. Seen in the spelling check of every package: a value pasted into the perl source
+  (`s/$word//gi`) ran `word o/system("touch PWNED")/e;#` and let `word colour\E|.*` take out everything; `skip` read as
+  a git pathspec turned off the check with an empty value, `src` or `*`; a failing `git grep` or perl counted as
+  "nothing found". Each time the job stayed green. Rules: the exceptions file is data. Values reach a program through
+  the environment (`WORD=$w perl -pe 's/(?<![\w-])\Q$ENV{WORD}\E(?![\w-])//gi'`), never into its source; `skip` takes
+  only an existing file (`-f`) as `:(exclude,literal)`; `word` only one whole word that itself is a finding; anything
+  else stops with exit code 2 (empty lines and `#` comments are skipped on purpose). The check fails closed: `git grep`
+  0 (found) → take out the excused words, a rest → 1; 1 (clean) → 0; anything else → 2; a failed perl → 2. Probe
+  each form of exception with an attack (code, a regex break-out, an empty value such as `skip` alone, a folder, a
+  glob, part of a word): expected is exit 2 and no side effect. Copy the shared `scripts/check-spelling.sh` from the
+  newest package (laravel-rust-monitor) instead of writing one; a package's own spellings go into
+  `scripts/spelling-exceptions`, one `skip <file>` or `word <word>` per line with its reason above it
+  (laravel-rust 0.3.0).
 
 ## Review checklist
 
@@ -534,4 +587,7 @@ A release on crates.io is final; a mistake is fixed by a new version and, when i
 - [ ] Crate name free on crates.io (checked before naming the repository and before the first publish), and not the bare name of a framework part.
 - [ ] CHANGELOG entry for the version; crate and tag versions equal; tag pushed after the publish.
 - [ ] Repository history and texts hold no secrets, hostnames, internal labels or infrastructure.
+- [ ] README examples compile from the published crate: `docs/readme-examples.md` and `docs/doctests/` beside the crate's `Cargo.toml` and in `include`; unpacked `.crate` passes `cargo test --doc --all-features`.
+- [ ] `scripts/check-spelling.sh` is the shared one; `scripts/spelling-exceptions` holds only `skip <file>` / `word <word>` lines with reasons.
+- [ ] Product package: tag on a green, reviewed commit; no `cargo package`/publish step when it depends on another one by git tag.
 - [ ] Any deviation from this skill has the maintainer's yes and is listed in §3.
