@@ -402,6 +402,10 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   it to the framework. Checked against laravel-rust 0.3.0.
 - Never assume the id a sequence hands out next: rollbacks don't reset sequences, so it depends on the tests that ran
   before. When a test needs a particular or matching id, set it when creating (§1).
+  On Postgres, move the sequence past such a row **forward only**:
+  `SELECT setval('t_id_seq', GREATEST((SELECT MAX(id) FROM t), (SELECT last_value FROM pg_sequences WHERE
+  sequencename = 't_id_seq')))`. A test transaction sees only its own rows, so `MAX(id)` alone can set the sequence
+  back below ids other tests already got. A loop that creates rows until the id matches still counts on the sequence.
 - **A second connection in a test app** comes from `.with_config(|config, _| { config.database.add_connection(
   "second", ConnectionConfig::new("sqlite:file:<name>?mode=memory&cache=shared")); })`. A `#[config::section]` in
   the test binary was not picked up (`database connection \`second\` isn't defined`), and a copy of the default's
@@ -481,6 +485,15 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   read of the key". Test it on a database of its own: one transaction holds the parent's row for 800 ms, the changes
   start 150 ms apart behind it; assert invariants, not an order, because SQLite hands its lock to whichever waiter
   tries first. Checked against laravel-rust 0.3.0.
+- **On SQLite a race test's order flips with laravel-rust 0.4.** 0.4 starts every transaction on a writable SQLite
+  connection with `BEGIN IMMEDIATE`: a transaction that holds "a row" in the test holds the whole database from its
+  first statement. A request that on Postgres, MySQL and MariaDB checks first and waits only at its write (a sign-in
+  that checks the old password, then waits for the account row while the password changes) waits on SQLite at its
+  first write of any kind (a throttle counted in the database) and checks afterwards: it sees the new state and is
+  refused. Symptom: a race test that was green on SQLite under 0.3 expects `204` and gets `422`, on SQLite only. Expect
+  the outcome per driver (`db::default_connection()?.driver() == db::Driver::Sqlite`) and assert the invariant the
+  test is about on every database, not a proxy for it (a stored digest that differs, where the real property is that
+  an old key never pairs with the new digest). Checked against laravel-rust 0.4.0.
 - **A concurrency test sees a read before the lock only if something is read there.** An account whose `may()`
   answers from the loaded model reads nothing before the change's lock, so a test with it stays green on code that
   asks for the rights first. In an application `may()` reads roles from the database, and that read is exactly what
@@ -714,8 +727,11 @@ multi-thread runtime. Check under a global subscriber before reporting "span nev
   for the capture too. Not a thread hop: the test runtime is current-thread. Rule: install once (`std::sync::Once`) a
   global subscriber that enables nothing but returns `Interest::sometimes()` from `register_callsite`, then
   `set_default` the capture; every thread decides for itself again. Prove it with a test whose own `info!` is reached
-  first on a spawned thread: red without the global, green with it. Assertions that something is *absent* from such a
-  capture pass vacuously under this trap; keep a positive anchor in the same capture.
+  first on a spawned thread: red without the global, green with it. Run that proof in a process of its own (the test
+  binary started again for that one test): beside other tests that set their own subscribers, each new dispatcher
+  rebuilds the interest, and the proof stays green in the full run without the fix (tracing-core 0.1.37,
+  laravel-rust 0.4.0). Assertions that something is *absent* from such a capture pass vacuously under this trap; keep
+  a positive anchor in the same capture.
 - **A secret in an outgoing URL stays out of the logs only with `.redact_url()`, and only a span capture proves it.**
   The HTTP client names the URL in its span (`url`, `url.full`) and in a debug line after the response. Under
   `client::fake()` the debug line isn't written, and `fmt()` prints a span's fields only with an event inside it, so a
@@ -892,7 +908,7 @@ No real devices or accounts: Playwright (`playwright-core` with `/usr/bin/chromi
       removes every copy, and the single mutants that stay green explained.
 - [ ] Mutation series in a warm build cache: `touch` before each run, an original run first that is green; a target
       copied from another folder gets `cargo clean -p <crate>` first; no two copies of a crate share a target dir.
-- [ ] No test relies on two sequences or on the next id a sequence hands out.
+- [ ] No test relies on two sequences or on the next id a sequence hands out; `setval` moves a sequence forward only.
 - [ ] Test helpers assert the response before they extract from it; no `.all(..)` over a list that may be empty;
       every negative check counter-proofed with a refused credential or an empty input.
 - [ ] Messages asserted in full, in every language; boundaries tested on the boundary; "empty" or "exactly these"
@@ -907,6 +923,8 @@ No real devices or accounts: Playwright (`playwright-core` with `/usr/bin/chromi
       accepted status.
 - [ ] A window between two transactions of one operation is hit by a listener on an event of the first one, with
       the wrong order as counter-proof.
+- [ ] SQLite race tests expect their own outcome since laravel-rust 0.4 (`BEGIN IMMEDIATE`) and assert the invariant on
+      every database.
 - [ ] Database "races" in `#[laravel::test]` named as sequential; the lock itself tested via `db::listen` (start and
       end of the statement anchored, inside the writing transaction — `begin` or, since 0.3, its savepoint), with
       counter-proofs incl. `skip_locked`/`no_wait`.

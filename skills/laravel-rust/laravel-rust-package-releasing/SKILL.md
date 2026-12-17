@@ -105,6 +105,10 @@ laravel-rust-wayfinder, laravel-rust-api-tokens and the packages after them (lar
   Simplest for two local trees, checked against laravel-rust 0.3.0: a `git worktree` of each side, both given a
   feature `pg = ["laravel-rust/database-postgres"]` in `[features]`, then from the new one
   `cargo semver-checks --baseline-root <old> --features pg,<the package's own features>`.
+- **A changed signature in an impl of a framework trait is invisible to it:** laravel-rust 0.4.0 made
+  `RequestGuard::user` take `&mut Request`; the package's guard changed with it, and semver-checks still reported
+  235/235 against the release before, as the trait isn't the package's. Name such a change in the Upgrading notes
+  yourself.
 - **A minor step in 0.x checks nothing:** from 0.4.x to 0.5.0 semver-checks takes the release as a major one and
   skips every lint ("0 checks: 0 pass, 279 skip", then "no semver update required"). Run it again with
   `--release-type patch` to see what the public API really changed; when that is clean, the CHANGELOG's Semver
@@ -482,9 +486,9 @@ Everything else (layout, lints, README outline, CHANGELOG, semver, reviews) is a
 - **No `cargo package` and no publish step** once it depends on another product package by git tag: `cargo package`
   refuses with `all dependencies must have a version requirement specified when packaging. dependency
   laravel-rust-<other> does not specify a version`. A CI copied from a crates.io package (the Rust job,
-  `rust-like-ci.sh`) has that step; remove it and say why in a comment there and in `AGENTS.md`. The clean `--locked` build of CI at the
-  tagged commit covers what an app builds from the tag. Run `cargo package --locked` once locally when setting the CI
-  up: it fails at once, not at the end of a full run.
+  `rust-like-ci.sh`) has that step; remove it and say why in a comment there and in `AGENTS.md`. The clean
+  `--locked` build of CI at the tagged commit covers what an app builds from the tag. Run `cargo package --locked`
+  once locally when setting the CI up: it fails at once, not at the end of a full run.
 - Tag only after the release commit is green in CI and passed review; a tag that moves later changes what apps build.
   A fix is a new tag, never a moved one.
 

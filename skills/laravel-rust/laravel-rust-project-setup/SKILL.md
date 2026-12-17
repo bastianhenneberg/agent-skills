@@ -5,7 +5,8 @@ description: Setting up, upgrading and gating a Laravel for Rust app or package 
 
 # Laravel Rust: project setup, upgrades and gates
 
-Checked against **laravel-rust 0.3.0** (CLI 0.3.0, CI Rust 1.100.1, MSRV 1.99).
+Checked against **laravel-rust 0.3.0** (CLI 0.3.0, CI Rust 1.100.1, MSRV 1.99); the 0.3 → 0.4 notes in §6 against
+**laravel-rust 0.4.0**.
 
 ## 1. Skills and their order
 
@@ -236,6 +237,50 @@ and origin kept, unused parts left out) than waited for.
   "database/migrations");`) and called as `migrations()` — in the app, in every package and in package test
   harnesses. The rest is behavior: sticky replica reads on by default, a zero `Decimal` keeps its scale, and the
   database queue's index is `jobs (queue, id)` (see `laravel-rust-performance` §5).
+- **0.3 → 0.4, what `docs/upgrade.md` doesn't say** (checked with 0.4.0, packages permissions and api-tokens):
+  - `RequestGuard::user` takes `&mut Request` instead of `&Request`. Symptom: ``error[E0053]: method `user` has an
+    incompatible type for trait``. Change the signature; code that calls a guard's `user` itself passes `&mut request`,
+    so a package with a guard in its API names that in its Upgrading notes. `cargo semver-checks` doesn't see it (the
+    trait is the framework's).
+  - Transactions make larger futures (about 20 KB): clippy pedantic's `large_futures` now fires on
+    `db::transaction(…).await` and on every function that awaits one. In a library, box the transaction inside the
+    public function (`Box::pin(db::transaction(async |_| { … })).await`), so applications that await it aren't asked
+    to box it themselves; in a test, box it there.
+  - The new guard chains (`Authenticate::via::<G>().or_session()`, `.optional()`) only fall back when the guard returns
+    `Ok(None)`. A guard that answers a missing credential with an error (for example `401` with
+    `WWW-Authenticate: Bearer`) stops there: `.optional()` and `.or_session()` then turn every guest away with that
+    error. Return `Ok(None)` for "no credential" to make the chains work, and give a plain `via` route its challenge
+    some other way.
+  - Optional and dev dependencies on packages that depend on the framework move too, or a feature or the test suite
+    pulls the old minor back in: `cargo tree -i laravel-rust --all-features -e all --target all` names exactly one
+    version.
+  - **One crypto stack: the app's own TLS features count too.** 0.4 installs aws-lc-rs as the rustls provider. A
+    dependency of the app that picks ring by a convenience feature keeps a second crypto library in the build: lettre's
+    `tokio1-rustls-tls` (→ `rustls-tls` → `ring`) did. `cargo tree -e features -i rustls` shows who switches
+    `rustls feature "ring"` on. For lettre use `["smtp-transport", "hostname", "tokio1-rustls", "aws-lc-rs",
+    "webpki-roots"]` (same roots, aws-lc-rs instead of ring) and ban it in `deny.toml`:
+    `[bans] deny = [{ crate = "ring", reason = "aws-lc-rs is the crypto provider, as in laravel-rust" }]`.
+    A `[[package]] ring` entry may stay in `Cargo.lock` as an optional dependency of `rustls-webpki`, even in a freshly
+    generated lock; it isn't built. Prove "gone" with `cargo tree --locked -i ring --target all` (empty) and the deny
+    ban (put the old feature back: `error[banned]`), not by grepping the lock. Check TLS for real: STARTTLS to a public
+    submission server (port 587) must get as far as `530 … Authentication Required`.
+    A package that uses ring itself puts a second crypto stack into every app: switch it to `aws-lc-rs`
+    (`default-features = false, features = ["aws-lc-sys"]`), whose `signature` API is the same; then
+    `cargo tree -i ring --all-features -e all` prints nothing. aws-lc-rs can't sign with an RSA key under 2048 bits, so
+    a test that a smaller key is refused signs PKCS #1 v1.5 by hand from two fixed primes (no key file, nothing secret
+    scanning flags).
+  - **`errors::public_message` follows the application's status mappings; `Error::status()` doesn't.**
+    `public_message` resolves the status through `errors.status::<T>()` first. Code that branches on `error.status()`
+    and shows `public_message` mixes two decisions: an app that maps a refusal's type to `500` gets the whole error,
+    context and paths included, in debug mode, and one that maps a cause to another `4xx` gets the cause. Show the
+    message only when `public_message` says the same as the error's own message without context, after adding a
+    context of your own (so a `5xx` written out whole never matches).
+  - **A read-only SQLite connection needs `mode=ro`.** On a writable SQLite connection 0.4 begins every transaction
+    with `BEGIN IMMEDIATE` (#1208). A connection locked only by `.initialize("PRAGMA query_only = ON")` then fails at
+    its first transaction with "attempt to write a readonly database". Open the file read-only instead: drop any
+    `mode=` from the URL and append `mode=ro`. The framework sees it, begins with a plain `BEGIN` and sets no WAL
+    pragma, so the file stays byte for byte as it was. Its URL parser takes the last `mode`, so the appended one wins.
+    `query_only` also blocks TEMP tables and `ATTACH`, which `mode=ro` doesn't; where arbitrary SQL can run, set both.
 - **Schema the framework builds itself differs by age.** When a new version's `queue::tables!` (or similar) creates
   the improved schema on a fresh database, a migration that alters the old schema fails there. Check first:
   `if !tx.schema().has_index("jobs", ["queue"]).await? { return Ok(()); }`. Test databases are fresh — the suite

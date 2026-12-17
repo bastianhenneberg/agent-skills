@@ -676,6 +676,83 @@ of `tries`, so keep the rounding exact. Test it with `travel_to` a time with a f
   (`QUEUE_CONNECTION` other than `sync`, a worker running), make writes a client may retry idempotent, and let
   periodic requests stay quiet after the first failure.
 
+- **Since laravel-rust 0.4, a debug build can overflow its stack under `schedule:run` and in nested scopes of
+  requests** (checked on 0.4.0, 2 MiB runtime worker or test thread). The cause is the framework,
+  laravel/rust-framework#1278 (open): each task-local layer of `Context::scope` (and 0.4's new `RunWork`) puts a
+  temporary the size of the scoped future on the stack when it polls, so every nested scope pays again. Under the
+  scheduler (`Run::handle`, three `task_local` scopes, `catch_unwind`, `Invocation::attempt`) about 1.9 MB are gone
+  before a listener or a scheduled command starts; commands were entered with 17–113 KiB left, and a daily prune
+  command or a listener on `ScheduledTaskFailed` that writes and mails aborts with "has overflowed its stack". A scope
+  nested in a request (a per-tenant connection, a language scope, the test's `app.scope` around the whole test body)
+  pays the same: a request that queried in a nested scope needed 2112 KiB on 0.4.0 (1920 on 0.3), with the fix
+  proposed in the issue (box the future once in `Context::scope`) 1600; an MCP call 2160 → 1696; scheduled commands
+  1984 → 560. A plain route handler without nested scopes stays at ~360 KiB either way. A release build isn't affected.
+  - **Until the release with the fix, use the workaround the issue names: `RUST_MIN_STACK` in cargo's `[env]`.** It
+    reaches everything cargo starts: tests, `cargo run` (the debug server behind `npm run dev`; tokio sets no stack
+    size of its own, so its workers take the value too) and CI jobs whose cargo reads the file (a cargo too old for the
+    file's `include`, such as 1.85, doesn't). It never reaches a release, a binary started directly, or systemd. Say
+    why it is there and when it goes:
+
+    ```toml
+    # .cargo/config.toml
+    [env]
+    # laravel/rust-framework#1278: in a debug build Context::scope copies the scoped future onto the stack, so
+    # schedule:run and nested scopes overflow a 2 MiB thread. Remove with the laravel-rust release that fixes it.
+    RUST_MIN_STACK = "8388608"
+    ```
+
+    Prove it arrived instead of assuming it: `/proc/<pid>/environ` holds it, and the thread stacks in
+    `/proc/<pid>/maps` are 8 MiB plus a 4 KiB guard. `[env]` doesn't override a variable that is already set (no
+    `force = true`), so `RUST_MIN_STACK=2097152 cargo test …` is the counter-proof without touching the file: the same
+    tests overflow again.
+  - **Measure whether it is the framework before reshaping anything.** Prefer the framework fix to reshaping packages.
+    Start with a plain app from the official starter and measure the same path (entering a scheduled task, a handler
+    with session, auth and Inertia, a query in a transaction); then add your own parts one at a time and measure again.
+    Reshape a package only for a part that adds clearly more than the framework's own layers. For reference, on 0.4.0
+    the plain starter enters a trivial scheduled task at 1735 KiB (660 on 0.3, 435 with the fix) and a page handler
+    at ~356 KiB.
+  - **Each middleware layer costs about 31 KiB of debug stack** of framework wrapping alone (an empty middleware, the
+    same on 0.3 and 0.4); 24 layers are ~1 MiB before the handler. Don't merge layers to save stack; count them when a
+    path is tight.
+  - **`Box::pin` at the call site doesn't shrink a big `match` future's own frame.** In a debug build every arm's
+    awaited futures sit side by side in the poll frame (one tool dispatcher had a 373 KB frame). `Box::pin(self.on(..))`
+    only shrinks the caller; `Box::pin(inner(..)).await` in each arm helped part-way (364 → 229 KB), since `Box::pin(x)`
+    still builds `x` in that frame first. Make the future in a small function of its own per arm when it must shrink.
+  - Find the owner of the stack by stopping gdb at the overflow (`handle SIGSEGV stop nopass`, run at the smallest
+    passing size minus 16 KiB) and summing the `sp` differences per frame by its symbol (`info symbol $pc`), per
+    middleware segment, and as a diff between two versions. `CARGO_PROFILE_DEV_DEBUG=0` doesn't change any frame size.
+  - **Work of your own under the scheduler: the closure form stays good practice, not a required workaround.** Run it
+    in a task of its own and let that task make the future: hand over a closure, box the future inside. It keeps a
+    command's frames small with or without the framework fix.
+
+    ```rust
+    async fn in_own_task<T, Work>(work: impl FnOnce() -> Work + Send + 'static) -> laravel::Result<T>
+    where
+        T: Send + 'static,
+        Work: Future<Output = laravel::Result<T>> + Send + 'static,
+    {
+        laravel::task::spawn(async move { Box::pin(work()).await }).await?
+    }
+
+    // in the command: let deleted = in_own_task(grant::prune).await?;
+    ```
+  - `laravel::task::spawn(future)` with a future the caller made is not the same: the caller's deep frame holds it first
+    (a command's frame grew from 38 to 52 KB that way). Without `Box::pin` inside the task, the frames that hand the
+    future to the runtime copy it on the deep stack (the helper's frame 8.7 KB instead of 0.3 KB). `Box::pin` around
+    a future the caller already made doesn't help. How much `spawn(future)` costs grows with the future: with small
+    prune futures (about 1 KB) it held the same margin as the closure, with bigger ones it overflowed. The closure
+    form is right for both, so use it everywhere instead of judging each future's size.
+  - Keep the command's own frame small: everything that awaits goes into the closure. A command whose debug frame is
+    21 KB overflowed on entry.
+  - To know a scheduled command's margin, run it with `schedule:run` at its due time in a debug build with the default
+    stack (`RUST_MIN_STACK=2097152` overrides the `[env]` value) and compare with the work inline. A package's own
+    small test app may not overflow inline (margins of 0–12 KiB seen); then the counter-proof is the margin, clearly
+    smaller inline than in its own task (76 KiB, the scheduler's floor), and the measured frames before and after.
+    Measure the margin by bisecting `RUST_MIN_STACK` in 4 KiB steps on the test binary (margin = 2 MiB − smallest
+    passing size); a function's frame size is in its prologue (`disassemble` in gdb: `sub $…,%rsp`, for big frames the
+    probe loop's `sub $…,%r11`); the stack left at a call is a gdb breakpoint on the command's `{closure#0}`, `$sp`
+    against the thread's mapping.
+
 ### 8.1 Console commands (checked on laravel-rust 0.2.0 and 0.3.0, building a "create the first admin" command)
 
 - **A command speaks the installation's language only inside a scope.** Without it `trans()` prints keys (§6.1).
@@ -838,5 +915,9 @@ keys although the scope is open.
 - [ ] Jobs that undo on failure: steps and undo in a task of their own, an explicit timeout, a half-made state that
       a new try names and a clean-up removes.
 - [ ] A delayed job rounds its wait up and releases itself when it runs before its moment (§6.6).
+- [ ] Since 0.4, until the framework fix: `RUST_MIN_STACK` in `.cargo/config.toml` `[env]` with a comment saying
+      when it goes; stack depth measured against a plain starter app before a package is reshaped (§8).
+- [ ] Work of your own under the scheduler (listener, scheduled callback, scheduled command) runs in a task of its
+      own that makes and boxes the future itself (§8, good practice since 0.4).
 - [ ] Since 0.3: a non-GET to an unknown address answers in the visitor's language (middleware, not a wildcard
       route), `public/` still served, Inertia visits go back, JSON keeps its 404.

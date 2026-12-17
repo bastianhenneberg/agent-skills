@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-security
-description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, lockout, credential stuffing), second-factor and recovery-code storage, one check per path (side paths, field listeners, security stamps, ending sessions), untrusted request data (host/IP fallbacks, values that follow the host, derived database connections, DNS answers), tenant and provisioning database roles and child process environments, routes hidden like an unknown path, secrets in logs and error texts, admin/MCP tools that change accounts, look-alike names, uploads, downloads of personal data, security headers and a strict nonce CSP, passkeys, Reverb channels. Use when building or reviewing sign-in, registration, reset, 2FA, rate limits, access gates, API tokens and OAuth grants, account-changing admin or MCP tools, tenant provisioning, response headers/CSP, real-time channels, or anything that logs request or mail data.
+description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, lockout, credential stuffing), second-factor and recovery-code storage, one check per path (side paths, field listeners, security stamps, ending sessions), untrusted request data (host/IP fallbacks, values that follow the host, on-demand certificate gates, derived database connections, DNS answers), tenant and provisioning database roles and child process environments, routes hidden like an unknown path, secrets in logs and error texts, admin/MCP tools that change accounts, look-alike names, uploads, downloads of personal data, security headers and a strict nonce CSP, passkeys, Reverb channels. Use when building or reviewing sign-in, registration, reset, 2FA, rate limits, access gates, API tokens and OAuth grants, account-changing admin or MCP tools, tenant provisioning, response headers/CSP, real-time channels, or anything that logs request or mail data.
 ---
 
 # Laravel Rust: security traps
@@ -238,6 +238,20 @@ password change).
 
 (laravel-rust 0.3.0, laravel-rust-api-tokens 0.5.1, laravel-rust-oauth 0.4.1.)
 
+### 3.8 `Auth::login` tells the app's listeners — call it only once every factor is through
+
+**Symptom:** after the upgrade to laravel-rust 0.4 a listener on `laravel::auth::events::LoggedIn<U>` (or
+`UserAuthenticated<U>`) runs for someone who typed the right password but never passed the code, passkey or link step.
+**Cause:** since 0.4 `Auth::login` dispatches `LoggedIn` and `UserAuthenticated`, and `Auth::logout` `LoggedOut`. A
+flow that logs the user in early and lets a middleware hold them at the second step (or ends the session there) is
+safe for the session but tells every listener "signed in".
+**Rule:** keep the half-signed-in state in the session under your own key and call `auth.login` only when the last
+factor is checked, on every path that reaches a second factor (password, link or code from the mail, passkey without
+user verification). Confirming the password for sudo is no sign-in: don't call `login` there. Test each path with
+`event::fake()`: after the first step plus a follow-up request `assert_not_dispatched::<LoggedIn<User>>()` and
+`UserAuthenticated`, after the factor `assert_dispatched`; counter-proof with `auth.login` moved before the challenge.
+(laravel-rust 0.4.0.)
+
 ## 4. Request data you can't trust
 
 ### 4.1 `request.host()` falls back to `localhost`
@@ -317,6 +331,42 @@ RFC 9111 §4.1 (`Vary`).
 - Mutation-test each branch: test cases for `.x`, the other scheme's default port and `APP_URL`'s host on another port.
 
 (laravel-rust-oauth 0.7.0 on laravel-rust 0.3.0.)
+
+### 4.1d A callback from a service on the same server meets `TrustHosts`
+
+**Symptom:** a service next to the app (a media server's webhook, a neighbour's health probe) posts to
+`http://127.0.0.1:<port>/…`, and every request answers `400 Bad request` ("the host `127.0.0.1` isn't trusted"), even
+`GET /login`. Feature tests and an E2E stack with `APP_ENV=local` pass.
+**Cause:** `trust_hosts([host of APP_URL])` compares the `Host` header, and the sender writes `127.0.0.1`; most such
+senders can't set another. `TrustHosts` is off in `local` and `testing`, so nothing before production sees it.
+**Rule:**
+- Point the callback at the app's public name (`https://app.example.com/…`). On the app's own server that address
+  stays on the loopback interface, and the reverse proxy passes the trusted host along.
+- Or, when the app's port listens on `127.0.0.1` only, trust the loopback name on purpose, with that reason next to
+  the `trust_hosts` call.
+- Prove every callback once outside `local`/`testing`: `curl -H 'Host: 127.0.0.1' http://127.0.0.1:<port>/login`
+  answers `400`, with the app's host the route answers.
+
+(laravel-rust 0.3.0.)
+
+### 4.1e A certificate gate reads a host with the same rule as the router
+
+**Symptom:** the endpoint a web server asks before it gets a certificate on demand (Caddy's `ask`) says yes to
+spellings of a tenant's host that no request is ever answered at: `ａｃｍｅ.example.com` (full-width letters),
+`acme。example。com` (U+3002), `acme%2Eexample.com`. Answers that say yes don't count towards a flood limit that
+counts refusals.
+**Cause:** two readings of one host. The router compares the bare `Host` (trimmed, one trailing dot removed, ASCII
+lower case); the gate parsed the asked name with `url::Host::parse`, which percent-decodes and maps through IDNA. What
+the parser normalises, a request never does, and the spellings grow with every letter.
+**Rule:**
+- Say yes only to a name whose parsed form equals its bare form, the spelling a request has; refuse every other one
+  and count it. Unicode domains stay reachable as their punycode form: SNI is always an A-label.
+- One function for the bare host, used by the router, by the gate's check of the application's own hosts and before
+  the parser.
+- One test that asks the gate and sends a request for each spelling: full width, `。`, `%2E`, two trailing dots, upper
+  case with one trailing dot; mutation-test the equality.
+
+(laravel-rust-multi-tenant 0.3.0 on laravel-rust 0.4.0.)
 
 ### 4.2 `request.uri()`/`path()` return the *original* URI
 
@@ -1047,6 +1097,13 @@ Checked with **webauthn-rs 0.6.2** and laravel-rust-authentication 0.4.0.
   renewable where the passkeys are, not under an app section that says "off".
 - `none` attestation, user verification `required`, RP ID and origin only from `APP_URL` (HTTPS with a domain name,
   localhost while developing); refuse switching passkeys on when `APP_URL` can't have them.
+- **No ceremony in a cookie session.** The framework's default session driver is `cookie`, and the webauthn-rs state
+  holds every allowed credential: a few passkeys outgrow the 4 KB a browser keeps (measured: 3 passkeys for a
+  confirmation, 15 with 64-byte ids for a registration, 20 for the second step ≈ 9–11 KB). laravel-rust 0.3 lost the
+  session silently; 0.4 answers 500 in debug/testing and drops the cookie in production. Refuse every options route
+  with a readable `409` that names `SESSION_DRIVER=database`, **before** loading the account's passkeys (or an empty
+  list answers 404 and tells who has passkeys), and refuse switching passkeys on; keep listing and removing usable.
+  Test each route with the driver set to `cookie`. (laravel-rust 0.4.0.)
 
 ## 11. Real-time channels (Reverb)
 
@@ -1087,6 +1144,8 @@ the member the session names.
 - [ ] Side paths discard unverified state; conditional writes carry their condition in `WHERE`.
 - [ ] Password consequences live in actions, not field listeners.
 - [ ] Ending sessions checks the session driver.
+- [ ] `auth.login` only after the last factor on every path; `LoggedIn`/`UserAuthenticated` tested as not dispatched
+      while a factor is still asked for.
 - [ ] Authentication facts live in request-local state (`#[laravel::once]` slot), never only in context values that
       jobs inherit.
 - [ ] Access that should end on a new password, admin 2FA reset or ended sessions is refused at read time against a
@@ -1130,7 +1189,8 @@ the member the session names.
       navigation included, dev and build.
 - [ ] Passkeys: `residentKey: "required"` for sign-in without an address; counter compared in the `UPDATE`, 0 never
       resets it; handle bound to the account; throttle per credential id and per place; signature checked before
-      account-state logging; removal forgets remembered browsers; last-factor rule under a row lock.
+      account-state logging; removal forgets remembered browsers; last-factor rule under a row lock; no ceremony in a cookie session (409
+      before the passkeys are loaded).
 - [ ] Every free-text field carries the printable-text rule, also beside a format rule; tests send NUL and U+202E.
 - [ ] A download of personal data: registered media type, key-only file name, `no-store`, `nosniff`.
 - [ ] Length rules check the normalized value that is stored, not the typed one.
@@ -1148,4 +1208,8 @@ the member the session names.
 - [ ] Reverb runs with `REVERB_APP_ACCEPT_CLIENT_EVENTS_FROM=none` unless the app needs client events.
 - [ ] A value that follows the request's host: trusted hosts only, one spelling, `Vary: X-Forwarded-Host` when
       cached, kept with state that waits for a second request.
+- [ ] A callback from a service on the same server reaches the app with a trusted `Host`, proven outside
+      `local`/`testing`.
+- [ ] A gate that hands out certificates for hosts reads a name with the router's rule and refuses every other
+      spelling (`%2E`, full width, `。`).
 - [ ] Code readable for people: domain names, short steps, framework forms, comments only for the why.

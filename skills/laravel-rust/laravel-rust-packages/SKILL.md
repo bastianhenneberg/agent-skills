@@ -697,6 +697,10 @@ after them (laravel-rust 0.1.4 to 0.3.0):
 - A page prop named like one the application shares (`links` in the starter) → the package's tests pass, and the
   app's `wayfinder:generate` refuses the page. Name props for the package's area (`contact_links`) and run
   `<pkg>:ui`, `wayfinder:generate` and `types:check` in a fresh copy of the starter before a release.
+- A `[patch]` on a path next to the repo (`{ path = "../chat" }`) left in `Cargo.toml` → green wherever the
+  neighbor lies beside it (the build machine, a CI copy that brings it along), red in a clean checkout (`patch
+  location … does not contain packages matching`). Before a push `grep -n '^\[patch' Cargo.toml` is empty and a clone
+  in an empty folder passes `cargo metadata --locked`.
 
 ## Review checklist
 
