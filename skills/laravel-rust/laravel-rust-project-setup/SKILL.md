@@ -18,7 +18,11 @@ Checked against **laravel-rust 0.3.0** (CLI 0.3.0, CI Rust 1.100.1, MSRV 1.99); 
 | Rust API Guidelines, Microsoft Pragmatic Rust Guidelines | reference for package APIs | read, no skill |
 
 **On conflict the framework skills win** for handlers, models, input, auth, tests, errors: `laravel::Result`, not
-`anyhow`; feature tests assert several things about one request. Write this order into `AGENTS.md`. Rejected:
+`anyhow`; feature tests assert several things about one request. Two places where `rust-best-practices` reads
+otherwise and the framework order decides: "ideally one assertion per test" (ch. 5.1) gives way to a feature test that
+checks status, database and toast of one request; `thiserror` for a crate's errors (ch. 4.3) gives way to
+`laravel::Result` in apps and packages alike, with an error type of its own where a caller must tell cases apart.
+Write this order into `AGENTS.md`. Rejected:
 generic Tokio skills that recommend `anyhow` and `tokio::spawn` (loses the request context — use `laravel::task`).
 Commit `skills-lock.json`; read a skill before installing (it runs with full agent rights).
 

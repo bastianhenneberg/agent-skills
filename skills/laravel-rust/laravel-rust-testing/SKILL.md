@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-testing
-description: What the framework's testing skill leaves out for Laravel for Rust apps — stale acting_as users, memoized feature flags, frozen time for rate limits and calendar days, the test database and ignored .env, query budgets with db::listen, paths outside HTTP (console, jobs, MCP), counter-proofs (mutations) so a green test can fail, parallel tests for throttles and count limits, tracing subscribers, Vitest + React Testing Library setup, and proof standards for E2E checks (including a real MCP client and real touch on phones). Use when writing or reviewing tests in tests/ or resources/js/tests/, setting up frontend tests, or deciding whether a check actually proves something.
+description: What the framework's testing skill leaves out for Laravel for Rust apps — stale acting_as users, memoized feature flags, frozen time for rate limits and calendar days, the test database and ignored .env, query budgets with db::listen, paths outside HTTP (console, jobs, MCP), counter-proofs (mutations) and positive controls so a green test can fail, a retried transaction aborted once, parallel tests for throttles and count limits, tracing subscribers, Vitest + React Testing Library setup, and proof standards for E2E checks (including a real MCP client and real touch on phones). Use when writing or reviewing tests in tests/ or resources/js/tests/, setting up frontend tests, or deciding whether a check actually proves something.
 ---
 
 # Laravel Rust: testing beyond the starter skill
@@ -15,6 +15,14 @@ The most common failure in our reviews was not a bug in code but a test that sta
 - **Counter-proof every protection:** remove the guard (throttle, policy, filter, limit) for a moment and watch the
   test go red. Back up the file first (`cp`), restore by copy — never `git checkout <file>` on a tree with other
   uncommitted work.
+- **Every negative check gets a positive control with the same tool.** "The secret is not in the log" needs a line
+  that *is* in the same capture; "refused" needs the same request with a valid credential that passes. For an error,
+  assert the particular reason (the message, the field, the status), not only "failed": a test that refuses for some
+  other reason (a missing CSRF token, a typo in the route) stays green on code without the guard.
+- **"Never test the framework" has one exception: a security decision that rests on framework behavior.** The
+  official testing skill is right that the framework's own features need no app tests. Where your protection relies
+  on a fallback of the framework (an unknown path's answer, `host()` without a header, the router's 405), test that
+  behavior in your app, since an upgrade can change it under you (`laravel-rust-security` §4.1, §4.2a, §5).
 - **"It waits for the commit" is proven by a rollback after the side effect was set up.** A writing MCP tool runs in
   one transaction with its log entry and, since mcp-access 0.10, may run again; the claim that its broadcasts, jobs,
   listeners and `db::after_commit` work (a file removed) go out only on commit needs its own test. Give the test app a
@@ -354,6 +362,11 @@ jobs, the scheduler or MCP calls `trans()` returns the raw key — the mail sent
 `app.two_factor.mail.reset.subject` as subject, while all HTTP tests were green. For every action reachable from
 console/job/MCP write one test that goes exactly that way and asserts the translated text.
 
+**`schedule:run` in a test, where the scheduler path itself is what is tested.** The official testing skill says
+never to invoke it, and for a scheduled task's logic that holds: call the action. Two cases need it anyway: proving
+that a scheduled command fits the debug stack (`laravel-rust-backend` §8), and a package that watches the scheduler
+itself (a monitor's heartbeat per run). Say the reason in a comment at the call.
+
 Console commands specifically (see `laravel-rust-backend` §8.1):
 - Test once per language: one app as the installation ships it, one built `.with_envs([("APP_LOCALE", "en")])`.
   A **package's** test app usually has no localization provider: `laravel_rust_localization::locale()` then answers
@@ -438,6 +451,17 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   }
   ```
   Checked against laravel-rust 0.3.0.
+- **On MySQL and MariaDB, fail a write without DDL.** Skipping MySQL (above) leaves the driver that commits on DDL
+  untested. To make a table refuse writes there, shadow it on the test's own connection:
+  `CREATE TEMPORARY TABLE <name> (id BIGINT)` causes no implicit commit, and inserts with the real columns fail; on
+  Postgres and SQLite drop the table as before. Keep it in one helper (`tests/failing_log/mod.rs`) and run the
+  counter-proof on MySQL too (laravel-rust 0.4.0, MySQL 8.4, MariaDB 11.8). The MySQL general log
+  (`SET GLOBAL general_log = 1`) shows the test's `BEGIN` and, after a DDL, a bare `SAVEPOINT` on an autocommit
+  connection.
+- **A test meant for one driver is skipped with a word, never silently green.** A test that returns `Ok(())` early on
+  SQLite (no database of its own, no trigger that aborts like a deadlock) counts as passed and hides that nothing was
+  checked. Print the reason (one line on stderr, `skipped on SQLite: …`) so the run shows what it didn't check, and
+  let the CI script's summary count the skipped cases.
 
 ## 6. Concurrency
 
@@ -705,6 +729,49 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   the lock comes first is a `db::listen` order test (the lock statement's position before the first statement on the
   application's table), counter-proved by removing the lock; the probe only shows that nothing deadlocks or fails.
   Report it that way instead of counting the probe as proof. Checked against laravel-rust 0.3.0.
+- **A retried transaction is tested by aborting it once, mid-closure.** A helper that runs a closure again on 40001,
+  1213 or 1020 has a second path that load tests rarely reach and that is where a value the request remembered
+  breaks it (`laravel-rust-backend` §3.3). Make the database abort the closure once, after its first write, like a
+  deadlock would:
+
+  ```sql
+  -- Postgres: a sequence counts, and no rollback takes it back
+  CREATE SEQUENCE abort_once;
+  CREATE FUNCTION abort_once() RETURNS trigger LANGUAGE plpgsql AS $$
+  BEGIN
+      IF nextval('abort_once') = 1 THEN
+          RAISE EXCEPTION 'forced abort' USING ERRCODE = 'serialization_failure';
+      END IF;
+      RETURN NEW;
+  END $$;
+  CREATE TRIGGER abort_once BEFORE INSERT ON security_log FOR EACH ROW EXECUTE FUNCTION abort_once();
+
+  -- MySQL/MariaDB: a MyISAM counter, which no rollback resets
+  CREATE TABLE abort_count (n INT NOT NULL) ENGINE = MyISAM;
+  INSERT INTO abort_count VALUES (0);
+  CREATE TRIGGER abort_once BEFORE INSERT ON security_log FOR EACH ROW BEGIN
+      UPDATE abort_count SET n = n + 1;
+      IF (SELECT n FROM abort_count) = 1 THEN
+          SIGNAL SQLSTATE '40001' SET MYSQL_ERRNO = 1213, MESSAGE_TEXT = 'forced abort';
+      END IF;
+  END
+  ```
+
+  Assert all or nothing (the change with its log entry, or neither) and that the abort really came (the counter is
+  2). On MySQL/MariaDB `CREATE TRIGGER` is DDL: run it on a database of its own ("A real deadlock needs an app
+  without `refresh_database()`"). SQLite has no such abort; skip it there with a word. Counter-proof: with the old
+  closure, which read `feature::value`, the test is red on all three servers
+  (laravel-rust 0.4.0, laravel-rust-authentication 0.17.2).
+- **A concurrency probe counts against the old code on the same database.** A green run of a new lock says nothing
+  until the old code went red in the same setup: same server, same data directory, same load, same probe. Count every
+  answer that isn't a success, not only deadlocks (`1213`, `1205`, `1020`, duplicate key, `409`, `500`), and use
+  **different** holders as well as one: two first inserts for different keys meet in the index gap, one key doesn't.
+  Two copies of one crate with the same version need their own `CARGO_TARGET_DIR` (§1): with a shared one, cargo
+  mixed up the binaries, and the numbers of a whole series belonged to the other state.
+- **Load tests around sessions run with `SESSION_DRIVER=database`.** The test default `memory` leaves out exactly the
+  writes that deadlock: ending other sessions, `destroy_others`, the session row of every request. A load test of
+  "switch the second factor on" missed the deadlock in memory; with the database driver the old code failed 32 of
+  60 times on MySQL (laravel-rust 0.4.0, MySQL 8.4, MariaDB 11.8).
 - A green Rust race test outside the database (memory cache, throttles) is weak evidence too: the test app may run the
   second request after the first finished. Measure with `Instant` that both really read first.
 - Unique index + parallel inserts: assert the loser gets a field error, not a 500.
@@ -900,7 +967,12 @@ No real devices or accounts: Playwright (`playwright-core` with `/usr/bin/chromi
 
 ## Review checklist
 
-- [ ] A test that forces an error through a schema change skips MySQL (implicit commit on DDL) and ran on all three drivers.
+- [ ] A test that forces an error through a schema change skips MySQL (implicit commit on DDL) or shadows the table
+      with a temporary one there, and ran on all three drivers; a test for one driver says why it is skipped elsewhere.
+- [ ] Every retried transaction has a test that aborts it once with 40001/1213 and finds all or nothing.
+- [ ] Concurrency probes: the old code red on the same database first; every failure counted; different holders;
+      session load with `SESSION_DRIVER=database`.
+- [ ] Every negative check has a positive control in the same capture, and errors are asserted by their reason.
 - [ ] A back-off or retry delay tested while new work keeps arriving; the reset after success counter-proofed by
       removing its call.
 - [ ] Every protection has a counter-proof that turns a test red — for rate limits also the key's scope; for

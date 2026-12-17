@@ -417,6 +417,11 @@ found before the publish). Check it the way a packager would: unpack the `.crate
 1. The release commit is green in CI, and the package and the app that uses it passed one review together (§2). For
    every release after the first, `cargo semver-checks` against the published version agrees with the version number
    (§2).
+   **Before any publish, prove the exact release commits in the starter app** (or the app the package is made for):
+   `[patch.crates-io]` on each package's release hash, `cargo update -p` and `cargo tree -i` to see the paths, then
+   the app's full test run, its UI commands (`<pkg>:ui`, `wayfinder:generate`) and a look at the changed pages. In
+   one round this probe found what the package's review and its builder had both missed: a retried transaction that
+   saved a setting without its log entry. A hash changed after the probe needs the probe again.
 2. `cargo package --locked` and `cargo publish --dry-run` (with the driver feature); read the file list. Check every
    keyword by hand for at most 20 characters: the dry run doesn't, and crates.io refuses the publish.
 3. Publish in dependency order (a package before the packages that depend on it); the registry token is set only for
@@ -498,6 +503,15 @@ Everything else (layout, lints, README outline, CHANGELOG, semver, reviews) is a
 - `cargo clippy -p <pkg>` fails deep in `laravel-rust-database`: not your bug, lint the workspace (the app brings the DB driver).
 - `cargo doc`/`cargo package` without the driver feature → fails in `laravel-rust-database`.
 - Framework minor bumped in the package, version only as a patch release → apps get two framework versions.
+- A companion file with its own version (`package.json` of the tooling, a lock, a manifest) left behind at the
+  release → the package says two versions. Raise it in the release commit and keep a test that compares it with
+  `CARGO_PKG_VERSION`.
+- A `pub` item nothing uses → clippy can't see it in a library (everything public counts as used), and it becomes API
+  to keep. Search each `pub fn`/`pub struct` outside `src` and the tests (`rg -w <name>` over the README, the app and
+  the other packages) before a release, and make it `pub(crate)` or remove it (before 1.0 in a minor).
+- A workaround for a framework gap spread over the code → nobody knows when it can go. Keep such code in one place
+  (`src/framework_gaps.rs` or a module of that name) with the issue it waits for and the condition to remove it, and
+  look at it with every framework release.
 - A package repository with its own CI shape, lint set or README order → whoever knows one package no longer knows all.
 - A `const fn` check that panics (path, name, format) behind a macro the package's users call: in a `const` item it
   fails the build, but `let x = the_macro![…]` only panics when it runs. Put the macro's expression in `const { … }`
@@ -587,7 +601,10 @@ Everything else (layout, lints, README outline, CHANGELOG, semver, reviews) is a
 - [ ] Header checks a test request can't reach (twice, bytes beyond visible ASCII) are unit-tested on a `HeaderMap`, with a counter-proof (§1).
 - [ ] Repository layout, lint set, `deny.toml`, `scripts/` and CI jobs as in §3; actions pinned; all jobs green.
 - [ ] Cargo.toml: English description, MIT, repository, readme, ≤ 5 keywords of ≤ 20 characters each (checked by hand, the dry run doesn't), valid categories, anchored `include` list with the UI folders, docs.rs features with the driver, dependency comments with checked licenses; framework minimum proven by the minimum job; `cargo package` file list read.
-- [ ] package.json (with a UI, or Wayfinder's runtime) private, only for the checks; `npm audit` clean.
+- [ ] package.json (with a UI, or Wayfinder's runtime) private, only for the checks; `npm audit` clean; its version
+      follows the crate's, kept by a test.
+- [ ] Before the publish: the starter (or the target app) built and tested against the exact release hashes.
+- [ ] No dead `pub` item; framework workarounds in one place, each with the condition to remove it.
 - [ ] Crate name free on crates.io (checked before naming the repository and before the first publish), and not the bare name of a framework part.
 - [ ] CHANGELOG entry for the version; crate and tag versions equal; tag pushed after the publish.
 - [ ] Repository history and texts hold no secrets, hostnames, internal labels or infrastructure.

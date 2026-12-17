@@ -514,6 +514,9 @@ nothing back proves the person's own hidden records stay out. A token that keeps
 not its records (audit 0.10.1: `hidden_kinds_through` with `Kind::of::<Model>()`, which the compiler checks): a list
 of ids costs a condition per record and fails past the database's limit of bound parameters.
 
+**A public read function that gets only the account** can't see what a token narrowed: say so in its docs, or offer a
+variant that takes the token (`laravel-rust-security` §7.6).
+
 ## 9. Building a package
 
 Learnings from laravel-rust-permissions, laravel-rust-mcp-access (first built as laravel-rust-mcp),

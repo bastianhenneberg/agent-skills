@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-backend
-description: Backend patterns and traps for Laravel for Rust apps beyond the starter skills — i64 ids, one action per operation shared by handler, console and MCP, stale models after query updates, transactions and row locks (rules across rows, get-or-create in someone else's transaction), unique checks, migrations that move or rename data, enum columns with unknown values, input structs (left-out fields, format rules, unknown enum values), runtime module switches as typed feature flags, per-user and per-mail language with laravel-rust-localization (scopes, cookies, plurals, background tasks), mail and job timeouts, the context per database, errors whose headers exist only after the response boundary, console commands, WebSockets, and error pages rendered after all middleware. Use when writing handlers, actions, models, migrations, input structs, feature flags, localization, mail, jobs, console commands or fallback routes.
+description: Backend patterns and traps for Laravel for Rust apps beyond the starter skills — i64 ids, one action per operation shared by handler, console and MCP, stale models after query updates, transactions and row locks (rules across rows, get-or-create in someone else's transaction, retried transactions and what the request remembers, MySQL snapshots and index-only locks), unique checks, migrations that move or rename data, enum columns with unknown values, input structs (left-out fields, format rules, unknown enum values), runtime module switches as typed feature flags, per-user and per-mail language with laravel-rust-localization (scopes, cookies, plurals, background tasks), mail and job timeouts, the context per database, errors whose headers exist only after the response boundary, console commands, WebSockets, and error pages rendered after all middleware. Use when writing handlers, actions, models, migrations, input structs, feature flags, localization, mail, jobs, console commands or fallback routes.
 ---
 
 # Laravel Rust: backend patterns and traps
@@ -20,7 +20,13 @@ Rust code to the same bar; a reviewer must be able to verify a rule by reading, 
 - The framework's expressive forms over hand-rolled plumbing: `route!`, `redirect!`, `props!`, `invalid!`,
   `abort_if`, `Valid<T>` — the same words the docs and the next reader use.
 - No clever generics, macros or trait layers for a single caller; repeat two lines rather than hide them.
-- Comments only for a non-obvious *why*. If code needs a comment to say *what* it does, rename or split it.
+- Comments only for a non-obvious *why*. If code needs a comment to say *what* it does, rename or split it. In a
+  library, a *why* may take a short paragraph when the reason is a race or a database quirk the reader can't see.
+- No TODO notes in code: do it, or put it in the tracker. That is stricter than `rust-best-practices`, which accepts
+  a TODO with an issue.
+- Line counts are a search aid, not a rule. A long function that reads as ordered steps (a migration,
+  `app::configure`, a mail's texts) stays whole, as `writing-laravel-rust-apps` says: don't extract mechanically to
+  meet a limit. A review that lists functions over 60 lines reads each one before calling it a finding.
 
 ```rust
 // readable — every line is a step of "invite a user"
@@ -164,6 +170,31 @@ with the app on its own connections (`laravel-rust-testing` §6, "A real deadloc
 `refresh_database()`"): ten rounds of two first exchanges through `task::map` on MySQL — `[200, 500]` with
 `db::transaction`, `[200, 200]` with the retries.
 
+**A retried transaction must not decide on anything the request remembers** (checked on laravel-rust 0.4.0,
+Postgres 18, MySQL 8.4, MariaDB 11.8). Symptom: once in a while under load, a sign-in setting is saved as loosened
+without its security log entry, audit entry, events or mail. Cause: a helper that retries the transaction on a
+deadlock or serialization failure (40001, 1213, 1020) ran the closure again. The first attempt had read the setting
+through `feature::value` and written the new value; the framework keeps both for the rest of the request, and the
+rollback takes back the rows, not that memory. The second attempt read "before" equal to the new value, saw no change
+and wrote no entry. The same holds for `auth.user()`, the session and the cache: nothing outside the database rolls
+back. **Rule:** a closure that may run again decides only on what it reads from the database inside the transaction,
+after its lock. Whatever comes from the request (the session id, a code hashed already, a budget taken in the cache)
+is settled before the transaction and only used inside. When the closure needs a memoized value, run it once
+(`db::transaction`, no retry) and let a database abort be an error. In the review, list every retried closure of the
+crate with what it reads. **Test:** make the database abort the closure once, after its first write, with a
+serialization failure, and assert all or nothing: the change with its log entry, or neither; assert as well that the
+abort really came (`laravel-rust-testing` §6).
+
+**On MySQL and MariaDB, never read first and then write "only the difference"** (checked on laravel-rust 0.4.0,
+MySQL 8.4, MariaDB 11.8). Symptom: syncing a holder's roles reports success and leaves a role that another request
+gave in between (MySQL), or fails with `1020 Record has changed since last read` (MariaDB). Cause: under REPEATABLE
+READ the first plain `SELECT` fixes the snapshot, and every later plain `SELECT` sees that old state, also behind a
+`FOR UPDATE` on another row. A `remove = before − after` computed from such a read misses what was committed since.
+**Rule:** let the statement carry the condition (`DELETE … WHERE holder_id = ? AND role_id NOT IN (…)` hits the
+current rows), or lock first and read nothing plain before the lock (a locking read doesn't fix the snapshot,
+`laravel-rust-testing` §6). Postgres takes a fresh snapshot per statement under READ COMMITTED, so it stays green
+there; `laravel-rust-performance` §2.5 holds only under this rule.
+
 **Get-or-create inside a transaction you don't own: lock one row that is always there** (checked on 0.3.0, Postgres
 17, MySQL 8.4, MariaDB 11.8, SQLite). Symptom: opening "the" conversation of a pair or "the" channel of a project
 fails as a `500` when two do it at once, but only on MySQL/MariaDB, and only when called from an outer transaction such
@@ -231,6 +262,13 @@ change to a role waits for someone being given it at the same moment (laravel-ru
   always waits behind the delete and then hits it. Load-test with deletes in the mix (measured: 2 % of changes ended
   in 500 without the lock, 5 % with it, 0 after the check).
 
+**`FOR SHARE` that reads only indexed columns locks only the index entry** (InnoDB, MySQL 8.4; checked on
+laravel-rust 0.4.0). A check "is the role still what I checked?" as `select id … for share`, answered from a
+secondary index, locks that index entry and not the row: a change of the row's other columns goes through while the
+check holds. Read a column outside every index under the lock (`is_system`), or take `FOR UPDATE`. Test it with a
+race on its own connections, after `ANALYZE TABLE` in the test's own database, and don't rely on the optimizer's
+choice: in the measurement only MySQL went red, MariaDB stayed green only because its optimizer read the row.
+
 To see the other order live (the locker first), stop the locking transaction right after its lock from psql:
 `begin; lock table <the table it writes next> in exclusive mode; select pg_sleep(3); commit;`. `EXCLUSIVE` lets its
 plain selects pass and blocks its first write, so its row lock is held while the other side tries.
@@ -270,7 +308,8 @@ database error — map it to the field error instead of a 500.
 
 ### 3.5 Migrations
 
-Forward only; never edit a migration that ran anywhere shared — add a new one with a current timestamp. Put every
+Forward only; never edit a migration that ran anywhere shared — add a new one with a current timestamp. That holds
+for a clean-up too: a shipped migration isn't rebuilt because it is long or reads badly. Put every
 index the new queries need into the same migration. `foreign_id(..).constrained()` / `.references(..)` adds the
 foreign key but **no index** (0.3.0): Postgres and SQLite then read the whole child table for every filter on that
 column and for every `ON DELETE CASCADE` check when a parent is deleted (only MySQL/MariaDB index a foreign key on their
@@ -381,6 +420,8 @@ page are far below it.
   `Query<T>` — not through `serde_json::from_value` + `validate()` (e.g. in an MCP tool). Normalize in the action.
 - Deserialize a settings struct directly instead of copying it field by field into an input struct.
 - Framework convenience rules next to an app's own guarded check are a bypass (`current_password`, security §3.1).
+- Every free-text field carries the printable-text rule (`laravel-rust-security` §4.6), not only those beside a
+  format rule (§4.2): a name, a label, a note.
 
 ### 4.1 In a change, a left-out field means unchanged — never `serde(default)` on a bool
 
@@ -621,6 +662,44 @@ worker whose clock lags the web server does the same. A guard that only returns 
 rest: `async fn handle(self, attempt: &Attempt)` … `attempt.release(rest)` after the transaction. A release uses up one
 of `tries`, so keep the rounding exact. Test it with `travel_to` a time with a fraction: the run before `at` is
 `assert_released_after(..)`, the run after it acts. (laravel-rust 0.3.0.)
+
+### 6.7 An outside service that keeps running is brought in line by one job, not by each action
+
+**Symptom:** an action tells another service to start something that goes on by itself (a recording, a stream, a
+container), and a second action is to stop it. A permission taken back while the start is still on its way leaves it
+running: the stop found nothing to stop, and the start succeeded a moment later. A worker that dies between the request
+and its answer, or a webhook that never arrives, leaves a row "starting" or "running" for ever.
+
+**Cause:** the transaction and the service's call can't commit together, and each action sees only its own half.
+
+**Rule:** actions write only what is *wanted* and dispatch one job per owner (`SyncRecording::of(id)`), in the same
+transaction. The job compares what is wanted with what the service lists as running, and acts on the difference:
+
+1. Read the open rows **before** asking the service for its list: a start in between must not look like one that ended.
+2. Stop what nobody wants, then start what is missing. Write the row "starting" under the owner's lock, and call the
+   service outside the transaction.
+3. **Compare again after starting.** That second look catches what was taken back while the start was on its way.
+4. Let the types ask for the permission: `start(track, consent: &Consented)`, where only the query that checked the
+   consent can build a `Consented`.
+5. Say what ends every open state without a webhook: the service doesn't list it any more → over; no answer within a
+   time longer than the client's timeout → failed and asked for again; a last limit after the owner ended.
+6. A scheduled sweep dispatches the same job for every owner with open rows. Webhooks only make it faster.
+7. **Stopping waits for no other step.** A call that must come before a start (telling people that they are recorded)
+   may hold up starting only. Written first in the job with a `?`, its failure kept a withdrawn recording running: stop
+   first, go on stopping after one stop failed, then return the errors together (`stopped.and(shown)`).
+   The same holds for the database: take the permission back in a transaction of its own before the clean-up that
+   follows (leaving, handing over, deleting). In one transaction, a listener with `at_dispatch` that fails in the
+   clean-up rolls the withdrawal back as well. And a service that is no longer set up to start still has to stop what
+   runs: leave the job early only when no row is open.
+8. **A lost answer isn't a refusal.** The service may have done the work, so every request keeps a row and a file name of
+   its own; a retry adds a row. Reusing the row of the "failed" request forgets a file that may exist.
+9. **Wanted means wanted by the current owner.** Compare each open row with the run it was asked for, not only with the
+   permission: otherwise a quick stop and start keeps the old run's work alive under a new one.
+10. An unreadable answer or a 404 to the list is an error. Taken for an empty list, it closes what still runs.
+
+Test the race with a fake whose start takes the permission back before it answers, and remove step 3 once to see that
+test fail. Give the fake a switch per call (the notice fails, the answer gets lost after the work began, the list is
+missing) and stop in each of these states. Checked on laravel-rust 0.4.0.
 
 ## 7. Container types and packages
 
@@ -886,6 +965,10 @@ keys although the scope is open.
       characters); measured: 40 000 words took 64 s per search on 10 000 rows.
 - [ ] A count `FOR UPDATE` followed by an insert runs in `transaction_with_attempts`, not `db::transaction`: on
       MySQL/MariaDB the first two rows for one key deadlock on the gap; what fails after the last attempt is retryable.
+- [ ] Every retried transaction's closure decides only on database reads under its lock, never on `feature::value`,
+      `auth.user()`, session or cache; a test aborts it once with 40001 and finds all or nothing.
+- [ ] MySQL/MariaDB: no plain read before the lock that a later "difference" depends on; deletes carry their
+      condition; a `FOR SHARE` check reads a column outside every index.
 - [ ] A get-or-create that may run inside someone else's transaction (an MCP tool) locks one fixed, always present
       row first, before the app's callbacks; proven with parallel openings of different keys on MySQL/MariaDB and a
       test app whose permission check reads the database.
@@ -915,6 +998,8 @@ keys although the scope is open.
 - [ ] Jobs that undo on failure: steps and undo in a task of their own, an explicit timeout, a half-made state that
       a new try names and a clean-up removes.
 - [ ] A delayed job rounds its wait up and releases itself when it runs before its moment (§6.6).
+- [ ] An outside service that keeps running: one job compares wanted with listed, again after starting; every open
+      state has an end without a webhook; stopping waits for no other step; a lost answer keeps its row (§6.7).
 - [ ] Since 0.4, until the framework fix: `RUST_MIN_STACK` in `.cargo/config.toml` `[env]` with a comment saying
       when it goes; stack depth measured against a plain starter app before a package is reshaped (§8).
 - [ ] Work of your own under the scheduler (listener, scheduled callback, scheduled command) runs in a task of its

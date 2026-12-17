@@ -86,6 +86,12 @@ anything counted as new is deleted first, then written once — or read `before`
 Without a lock on the owner's row, a concurrent insert of the same value now hits the unique index (an error) where
 delete-all-and-rewrite silently won; lock the owner first if two writers are possible.
 
+**On MySQL and MariaDB, "before" must not come from a plain read made earlier in the transaction.** That read fixes
+the snapshot, and the difference then misses what another request committed in between: a sync reported success and
+left a role standing. Let the delete carry its condition (as in the rule above), and lock before any plain read
+(`laravel-rust-backend` §3.3). Where that can't be guaranteed, delete-all-and-rewrite under the owner's lock is the
+correct form; the saved queries are not worth a wrong set.
+
 ### 2.6 A limited eager load, and its count
 
 Where one parent may have thousands of children (an organization's people), loading all of them with every read
@@ -160,6 +166,10 @@ rows stay out. Prove the test by putting the list back and watching it fail.
   "fixing" a repeated statement, find out which call sites run it and for which row; only the same row read twice is a
   duplicate. Feature flags read one by one are the same case (§2.1). Report the count honestly, before = after, with
   the reason.
+- **One rights check per request, when middleware and handler ask the same.** The middleware's answer is the
+  handler's; a second identical check costs a query per page. Keep the second one only where the handler is public
+  and an app may mount it without the middleware (a package's handler): there it is the protection, and the query is
+  its price. Say so at the check.
 
 ## 5. Server work off the request path
 
@@ -244,7 +254,9 @@ entry **and** in the module that picks frames: a `vi.mock` counter only notices 
       holds, every stored/given combination tested.
 - [ ] No condition built from an ID list read from a table that can grow; hiding by a shared property, tested with
       one and with 20,000 rows at the same query count.
-- [ ] A "repeated statement" warning traced to its call sites and rows before anything is merged.
+- [ ] A "repeated statement" warning traced to its call sites and rows before anything is merged; one rights check
+      per request unless the handler is public without its middleware.
+- [ ] On MySQL/MariaDB a set saved by difference reads nothing plain before its lock.
 - [ ] Index in the migration for every new filter/sort; `EXPLAIN` for scans; index proof run with
       `enable_seqscan=off` + `auto_explain`, timings taken elsewhere; an index test also checks the app's real
       `order by`.

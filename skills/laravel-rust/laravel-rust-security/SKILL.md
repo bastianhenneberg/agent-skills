@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-security
-description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, lockout, credential stuffing), second-factor and recovery-code storage, one check per path (side paths, field listeners, security stamps, ending sessions), untrusted request data (host/IP fallbacks, values that follow the host, on-demand certificate gates, derived database connections, DNS answers), tenant and provisioning database roles and child process environments, routes hidden like an unknown path, secrets in logs and error texts, admin/MCP tools that change accounts, look-alike names, uploads, downloads of personal data, security headers and a strict nonce CSP, passkeys, Reverb channels. Use when building or reviewing sign-in, registration, reset, 2FA, rate limits, access gates, API tokens and OAuth grants, account-changing admin or MCP tools, tenant provisioning, response headers/CSP, real-time channels, or anything that logs request or mail data.
+description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, lockout, credential stuffing), second-factor and recovery-code storage, one check per path (side paths, field listeners, security stamps, ending sessions and remembered browsers, one lock order, the log in the change's transaction), untrusted request data (host/IP fallbacks, values that follow the host, on-demand certificate gates, derived database connections, DNS answers), tenant and provisioning database roles and child process environments, routes hidden like an unknown path, secrets in logs, `Debug` and error texts, constant-time comparison, code a package generates, admin/MCP tools that change accounts, look-alike names, uploads, downloads of personal data, security headers and a strict nonce CSP, passkeys, Reverb channels. Use when building or reviewing sign-in, registration, reset, 2FA, rate limits, access gates, API tokens and OAuth grants, account-changing admin or MCP tools, tenant provisioning, response headers/CSP, real-time channels, or anything that logs request or mail data.
 ---
 
 # Laravel Rust: security traps
@@ -56,6 +56,10 @@ rate_limit::clear(&key).await?;
 ```
 Wrong: `rate_limit::check(..)` → `hash::check(..)` → `rate_limit::hit(..)` around anything slow (password, external
 call, mail send). Test it with `join_all` over parallel failures, not with a loop.
+
+The official `auth-and-authorization` skill (laravel/rust 0.4.0) shows
+`auth.attempt(..).throttle(Limit::per_minute(5))`, one budget per sign-in, which is a fine start for a small app. A
+sign-in that strangers reach needs the three budgets of §1.3a; keep that stricter form where an account matters.
 
 ### 1.3 A rate limit is not a ceiling: guessable factors need lockout and a notice
 
@@ -121,6 +125,15 @@ against the account's own few codes, and only when the input looks like such a c
 stored in history; otherwise enable `encrypt_history` and call `inertia::clear_history()?` after the state change.
 See `laravel-rust-inertia`.
 
+### 2.3 Compare secrets in constant time
+
+A token, a signature, an API key or a stored digest compared with `==` returns at the first differing byte, and the
+time tells an attacker how much of a guess was right. Compare digests, never the secret itself, with a constant-time
+function (`subtle::ConstantTimeEq`, or a shared helper such as `laravel_rust_support::same_hash`), and look a token
+up by a selector part, then compare its verifier in constant time. Codes under 112 bits go through `laravel::hash`
+(§2.1), whose check is constant-time already. In a review, search for `==` on anything named `token`, `secret`,
+`signature`, `hash` or `key`.
+
 ## 3. One check, one path
 
 ### 3.1 A convenience rule next to your own throttled check bypasses it
@@ -180,6 +193,12 @@ test accounts with the app's cost factor, or the first login changes the state.
 sessions without a password change (admin 2FA reset), delete by `user_id` yourself, and refuse with a clear error on a
 driver other than `database` instead of silently leaving sessions alive. Before relying on a framework default
 method, check which implementations actually override it.
+
+**"End all sessions" ends the remembered browsers too.** A browser with a "stay signed in" cookie comes back with a
+new session on its next request (`remember::restore`), so deleting sessions alone leaves it signed in. Every path that
+ends someone's sessions — a console command (also `--all`), an admin action, the owner's "sign out everywhere", a
+stolen cookie — deletes the remembered rows as well, in the same transaction and in the crate's lock order (§7.4).
+Test it with a remembered browser: after the command, its next request lands at the sign-in page.
 
 ### 3.6 Who a request is belongs to the request, not to its context
 
@@ -429,6 +448,9 @@ connection opens the central database, which PUBLIC may connect to by default.
   parser the driver uses (it decodes `%75ser` to `user`), and refuse to start when the base URL names `user`, `password`, `dbname`, `options`,
   `sslcert` or `sslkey` in its query. Decide on purpose whether `init_sql` of the base connection belongs to the
   derived one.
+- Read every part of the URL as the driver does, the path too: the driver decodes `%xx` in the database name, so a
+  check on the raw path text (`/central` against `/%63entral`) misses what the driver opens. Take the name after
+  decoding, or refuse a path with `%`.
 - Test the behavior, not the string: over the derived connection, `SELECT current_user, current_database()` must
   give its own role and database, with the base URL carrying credentials in its query. A test that connects with
   hand-built credentials (to prove "role A can't open B") says nothing about the code's connection.
@@ -548,6 +570,10 @@ JOIN pg_roles g ON g.oid = m.grantor WHERE m.member = 'provisioner'::regrole`.
 
 (PostgreSQL 16–18.)
 
+**Reading `std::env` directly is right here.** `writing-laravel-rust-apps` puts environment access in `src/config/`,
+and for settings that holds. A child process's environment is an allowlist built from the parent's real environment
+(`std::env::vars()` filtered by name), not configuration; build it next to the spawn and say why in a comment.
+
 ### 4.9 A DNS answer is data from outside: check each record's name
 
 **Symptom:** a domain proof by TXT record (`_verify.<host>` holds a token) counts although the token stands under
@@ -560,6 +586,15 @@ exactly the case a simple probe builds.
 **Rule:** match `record.name()` against the asked name, or the target of a CNAME from the same answer, before reading
 the data. Test with a test name server that answers the asked name with some TXT **and** the token under a foreign
 name; a counter-proof proves something only if its case builds the dangerous state. (laravel-rust 0.3.0.)
+
+### 4.10 Code a package writes is escaped for its target language
+
+A generator (route helpers in TypeScript, a config file, SQL) puts values from the app into another language's
+source. Escape each value for that language and context (a TS string literal, a JSON value, a shell word), not with
+the Rust `Debug` of a string, and keep a test with quotes, backslashes, `</script>` and line separators in a value.
+URLs built from values must not start with `//`: a route whose first segment is a wildcard, given `/evil.test`,
+became `//evil.test/…`, a link to another host. Strip or encode a leading slash of a value that fills the first
+segment, and test it (laravel-rust-wayfinder 0.4.1).
 
 ## 5. "Like a path that doesn't exist"
 
@@ -591,6 +626,12 @@ A route that should answer rejected callers exactly like an unknown path is hard
   hidden page says it exists. Hide it in a **global** middleware that turns a 405, or an `OPTIONS` answer with
   `Allow`, under the hidden prefix into the real unknown-path answer; and give each write-only route under the prefix
   a GET twin that aborts 404, or the GET itself answers 405. Checked against laravel-rust 0.3.0.
+
+**403 or 404 is decided per guard, not per package.** A guard of a whole area (a module switched off, a tenant's
+records, developer tools) answers like an unknown path, as the official skill says for tenants. A guard on one action
+inside an area the caller may see (a missing permission on a page they reach) answers `403`, so the UI can say why.
+Both in one package is no inconsistency (`RequirePermission` 403, `MayManageRoles` 404); write the choice next to
+the guard.
 
 **Rule:** don't imitate the answer — let the real unknown-path answer be produced, and reject before any middleware
 that answers itself (CSRF, throttle). Compare status, header names (minus `date`/`x-request-id`) **and** body bytes
@@ -687,6 +728,21 @@ foreign id for the same answer. Checked against laravel-rust 0.3.0.
   `$ref` (bounded depth); compare secret names without regard to case, as the shared list does. With
   laravel-rust-mcp-access 0.10, name a tool's secret arguments in `Tool::secret_arguments`; test a nested field, a
   map value and a `$ref`.
+- **Every way into a log masks the same.** A second writer next to the main one (a "record this for the app" helper,
+  a call the browser triggers) stored arguments unmasked while tool calls were masked. Route every writer through
+  the one masking function. Inside a secret object, its map *keys* are secret too (an object keyed by the API keys
+  themselves): replace them, or number them, not only the values.
+- **No derived `Debug` on a type that holds a secret.** `#[derive(Debug)]` on an input with a password or client
+  secret, a mail carrying a reset link, a cookie value, an event with a token or a return type such as a presented
+  token prints the secret wherever `{:?}` reaches: an error chain, a `tracing` field, a failed `assert_eq!` in CI.
+  Write `Debug` by hand with the secret as `"[redacted]"` (or wrap it in a type whose `Debug` masks), and test the
+  output; a counter-proof with the derive turns the test red. Removing `Debug` from a public type is breaking, a hand
+  written one is a patch.
+- **A `4xx` from a tool or job is the caller's mistake, not an internal error.** Don't turn it into "Something went
+  wrong." and log it as a server error. Hand errors to `laravel::report` and let the framework decide (it leaves 4xx
+  out of the log), show the client only texts the app wrote for it (`abort_with`), never the text of a wrapped error:
+  `Error::new(409, error)` showed SQL with its values and an internal address. A type the app maps to 500
+  (`errors.status::<T>(500)`) stays hidden.
 
 ## 7. Admin and API tools that change accounts
 
@@ -796,6 +852,13 @@ first.
 
 (laravel-rust-permissions 0.6.1/0.7.0 on laravel-rust 0.3.0.)
 
+**Bringing in a lock order means checking every transaction of the crate against it**, console commands and
+clean-up jobs included, not only the path that deadlocked. One path left in the old order makes new deadlocks: after
+"account row first" went into the web paths, the console's `end-sessions`, left in its old order, failed in 53 of 60
+rounds against them, where it had failed in none before the change. Make
+a table of every `db::transaction` in the crate with what it locks first, or why its order can't close a circle
+(laravel-rust-authentication 0.17.2).
+
 ### 7.5 Check what you read under the lock, not what you read before it
 
 **Symptom:** the route refuses to take a permission the actor doesn't hold, but the same change from the library's
@@ -836,6 +899,10 @@ and names what a client with that token doesn't see on top of `hidden_in_audit`,
 themselves; from 0.10.1 whole kinds go into `hidden_kinds_through` (`Kind::of::<Model>()`) instead of a list of
 record ids. Answer `hidden_through` from the token's narrowing, not `Ok(Vec::new())` by habit, and keep the
 `current_token()` rule for every other package hook that gets only the account.
+**A visibility filter covers every column that names a person**, the holder and "made by" alike, and fails closed
+for a column it doesn't know. A filter that hid entries *about* hidden people still showed entries *made by* them.
+A package's own read function that receives only the account warns in its docs that it can't see a token's narrowing,
+or offers a variant that takes the token.
 **Kinds without an area stay visible to every token.** `hidden_kinds_through` hides only the kinds you list, so a
 kind missing from your map is read by a token that reaches nothing but the audit log. That includes kinds no model
 writes any more: entries of a removed module or from before a rename keep the kind they were written with
@@ -871,6 +938,10 @@ makes the change needs this, not only the main one (admin form, own change witho
 Settle what the entry needs before the transaction opens: the confirmation that names who made the change (the
 sudo of the person in the browser) is checked and refused there, so nothing is written for a change that may not
 happen, and the mail after the commit names the same person.
+**One exception: the answer to an attack.** When a stolen remember cookie comes back, ending the sessions and the
+remembered browsers must not depend on the log: lock the account, end everything and commit, then write the log
+entry (and its event) in a second transaction. A broken log then costs the entry, never the lock-out; the thief gets
+an error and is signed out either way (laravel-rust-authentication 0.17.2).
 Test each path with a trigger that refuses inserts into the log table
 (`CREATE TRIGGER … BEFORE INSERT … EXECUTE FUNCTION refuse()`): error answer, no success toast, record unchanged,
 no log or audit entry, no mail; and prove the test red against the old order. Checked against laravel-rust 0.3.0.
@@ -1014,6 +1085,9 @@ fills an element after inserting it needs the empty-string hash too.
   `api_prefix("")`.
 - Paths hold secrets (`/reset-password/{token}`): log only the first path segment of the page and only the origin of
   a blocked URL; cap body size and rate.
+- Cap a public endpoint that writes to the log twice: per client **and** overall. A limit per client alone lets many
+  clients fill the disk. Check the per-client limit first, so one client that is refused doesn't use up the overall
+  budget; a test with one noisy client and one quiet one keeps that order (laravel-rust-security-headers 0.4.1).
 - A route that sends its **own** `Content-Security-Policy-Report-Only` (to try a new policy) must still get the
   enforced policy: up to laravel-rust-security-headers 0.2.x it got none, from 0.3.0 the package adds it. Only a
   route's own `Content-Security-Policy` decides alone.
@@ -1143,7 +1217,14 @@ the member the session names.
 - [ ] No framework convenience rule beside the app's own guarded check; one path per protected action.
 - [ ] Side paths discard unverified state; conditional writes carry their condition in `WHERE`.
 - [ ] Password consequences live in actions, not field listeners.
-- [ ] Ending sessions checks the session driver.
+- [ ] Ending sessions checks the session driver and ends the remembered browsers too, on every path (console
+      `--all` included).
+- [ ] One lock order for the whole crate, checked against every transaction, console commands included.
+- [ ] Secrets, signatures and digests compared in constant time; no `==` on them.
+- [ ] No derived `Debug` on types holding secrets; every writer into a log masks through the same function, map keys
+      in secrets too; a 4xx from a tool or job is shown, not reported as a server error.
+- [ ] Generated code escapes values per target language; no URL from a value starts with `//`.
+- [ ] Public endpoints that log are capped per client and overall, per-client first.
 - [ ] `auth.login` only after the last factor on every path; `LoggedIn`/`UserAuthenticated` tested as not dispatched
       while a factor is still asked for.
 - [ ] Authentication facts live in request-local state (`#[laravel::once]` slot), never only in context values that
