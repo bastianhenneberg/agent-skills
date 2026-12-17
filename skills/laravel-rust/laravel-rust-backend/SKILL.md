@@ -610,6 +610,18 @@ A killed process (deploy, OOM, `kill -9`) stops it the same way.
 
 (laravel-rust 0.3.0.)
 
+### 6.6 A delayed job that comes back to a "not yet" must put itself back
+
+**Symptom:** a job dispatched with `.delay(..)` to act at a moment (end a meeting at its time) runs, finds the moment
+not reached yet, returns `Ok(())`, and the thing never happens.
+**Cause:** `.delay` takes a `Span`; computing it as `at.as_second() - now.as_second()` floors both sides, so with a
+sub-second `at` (RFC 3339 input with a fraction, Postgres keeps microseconds) the job runs up to a second early. A
+worker whose clock lags the web server does the same. A guard that only returns on "not due" loses the job for good.
+**Rule:** round the wait up (`(millis + 999) / 1000` seconds), and when the job still runs early, put it back with the
+rest: `async fn handle(self, attempt: &Attempt)` … `attempt.release(rest)` after the transaction. A release uses up one
+of `tries`, so keep the rounding exact. Test it with `travel_to` a time with a fraction: the run before `at` is
+`assert_released_after(..)`, the run after it acts. (laravel-rust 0.3.0.)
+
 ## 7. Container types and packages
 
 - `Inject<T>` in a `pub` handler of a package pulls `T` into the public API ("type is more private than the item").
@@ -825,5 +837,6 @@ keys although the scope is open.
 - [ ] Side effects in jobs bounded in total, nothing slow after the point of no return.
 - [ ] Jobs that undo on failure: steps and undo in a task of their own, an explicit timeout, a half-made state that
       a new try names and a clean-up removes.
+- [ ] A delayed job rounds its wait up and releases itself when it runs before its moment (§6.6).
 - [ ] Since 0.3: a non-GET to an unknown address answers in the visitor's language (middleware, not a wildcard
       route), `public/` still served, Inertia visits go back, JSON keeps its 404.
