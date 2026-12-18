@@ -936,11 +936,29 @@ above. Check the text of the page, de and en. Two versions of laravel-rust-local
 a package on another; `cargo tree -i laravel-rust-localization@<version>`) are two separate scopes: `t()` then prints
 keys although the scope is open.
 
+### 6.8 A job that "may run twice" writes its files under names only that run knows
+
+**Symptom:** a job meant to be harmless when two copies run at once (dispatched per finished part, by a sweep and on a
+withdrawal) ends with the row saying `stored` and naming a key, while the file on disk was encrypted with another key
+or is gone. Every later run fails on reading it, and the sweep queues it again: failed jobs without end.
+**Cause:** the lock (owner's row `FOR UPDATE` plus a state check) only wraps the database update. The slow file work
+before it writes to a target derived from the row (and to a fixed `.partial` beside it). Two runs overwrite each other,
+and the loser's "remove my file, someone else was first" removes the winner's.
+**Rule:**
+- Each attempt writes under a random name of its own (temporary file included); the name and the key go into the row
+  together, in the locked transaction, after re-reading the state. The loser deletes only its own name.
+- Or hold a lock per owner around the whole run (a cache lock in job middleware, `queues.md`).
+- "Idempotent" is not "safe at once": a worker with `--concurrency` or a second worker runs copies side by side even
+  when today's deployment runs one. A package must not assume one worker.
+- Test it: `tokio::join!(app.job(job.clone()), app.job(job))` with inputs of a few MB, then read the result back.
+  (laravel-rust 0.4.0.)
+
 ## Review checklist
 
 - [ ] Reads like Laravel: domain names, short steps, framework forms, no single-use abstraction.
 - [ ] `i64` ids everywhere, including new packages.
 - [ ] Every operation in one action used by all callers; no second way left behind.
+- [ ] A job that may run twice at once writes files only under per-attempt names, or holds a lock per owner for the whole run; proven with two copies joined in one test.
 - [ ] No starter example code left running.
 - [ ] Models reloaded or updated after query updates; write conditions in `WHERE`.
 - [ ] Unique violations map to field errors; indexes in the migration; migrations safe on fresh and old schemas.
