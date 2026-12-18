@@ -458,13 +458,16 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   counter-proof on MySQL too (laravel-rust 0.4.0, MySQL 8.4, MariaDB 11.8). The MySQL general log
   (`SET GLOBAL general_log = 1`) shows the test's `BEGIN` and, after a DDL, a bare `SAVEPOINT` on an autocommit
   connection.
-- **After an expected database error, prove the connection still writes.** A test that checks a CHECK constraint (or
-  any refused write) twice: on Postgres the first error aborts the test's transaction (`current transaction is
-  aborted`), the second attempt fails for that reason, and the test is green without checking anything. Wrap each
-  forbidden write in `db::transaction(async |_| …).await`: inside the test's transaction that is a savepoint, only it
-  rolls back, and the test goes on. Then read the row with a plain query and assert it is unchanged. Counter-proof:
-  the CHECK taken out of the migration turns the test red. Green on Postgres, MySQL 8.4, MariaDB 11.8 and SQLite
-  (laravel-rust 0.4.0).
+- **After an expected database error, prove the connection still writes.** On Postgres an error aborts the
+  transaction it happens in (`current transaction is aborted`), and every later statement in it fails for that reason.
+  Since laravel-rust 0.4.0 the test connection gets a savepoint of its own at every checkout on Postgres
+  (laravel-rust-database `src/db/pools.rs`, `pg_checkout_savepoint`), so a refused write issued as its own query
+  doesn't poison the next one. The trap stays for several statements on one checkout: inside one `db::transaction`, a
+  held connection, or code that runs both attempts in one closure. A test that checks a CHECK constraint (or any refused
+  write) twice there is green without checking anything. Wrap each forbidden write in `db::transaction(async |_| …)
+  .await` (a savepoint, only it rolls back), then read the row with a plain query and assert it is unchanged.
+  Counter-proof: the CHECK taken out of the migration turns the test red. Green on Postgres, MySQL 8.4, MariaDB 11.8
+  and SQLite (laravel-rust 0.4.0).
 - **A test meant for one driver is skipped with a word, never silently green.** A test that returns `Ok(())` early on
   SQLite (no database of its own, no trigger that aborts like a deadlock) counts as passed and hides that nothing was
   checked. Print the reason (one line on stderr, `skipped on SQLite: …`) so the run shows what it didn't check, and
