@@ -134,6 +134,20 @@ up by a selector part, then compare its verifier in constant time. Codes under 1
 (§2.1), whose check is constant-time already. In a review, search for `==` on anything named `token`, `secret`,
 `signature`, `hash` or `key`.
 
+### 2.4 A file sealed in authenticated blocks: authenticate the last block before trusting the length
+
+**Symptom:** a file in the STREAM format (aead-stream 0.6, AES-256-GCM, each block with its own tag, the nonce flags
+the last block) is cut exactly one tag (16 bytes) past a block boundary. Playback answers 200/206 with the shorter
+length and no error; only a full decryption notices.
+**Why:** `open` computes the length from the file size, and a remainder of exactly one tag reads as an empty last
+block. A reader with random access (`read_at`) never reads past that length, so the supposed last block is never
+decrypted, and the full blocks before it pass as "not last". A special check for a remainder of 1..15 bytes covers
+only part of it.
+**Rule:** `open` decrypts the last block once (at most one block, e.g. 64 KiB). Only the real last block passes with
+the last-block flag, so every cut, and a wrong key, fails before a byte goes out. Test: after 1..k full blocks cut at
+remainders 0, 1, TAG−1, TAG, TAG+1 and BLOCK−1; `open` refuses each, and a counter-proof without the check in `open`
+is red. Applies to every block-wise authenticated format with random access (laravel-rust 0.4.0).
+
 ## 3. One check, one path
 
 ### 3.1 A convenience rule next to your own throttled check bypasses it
@@ -1225,6 +1239,7 @@ the member the session names.
       in secrets too; a 4xx from a tool or job is shown, not reported as a server error.
 - [ ] Generated code escapes values per target language; no URL from a value starts with `//`.
 - [ ] Public endpoints that log are capped per client and overall, per-client first.
+- [ ] A reader of a block-wise sealed file (STREAM) authenticates the last block in `open`, before it trusts the length; cuts at every remainder around a block boundary tested (§2.4).
 - [ ] `auth.login` only after the last factor on every path; `LoggedIn`/`UserAuthenticated` tested as not dispatched
       while a factor is still asked for.
 - [ ] Authentication facts live in request-local state (`#[laravel::once]` slot), never only in context values that
