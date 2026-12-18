@@ -593,6 +593,19 @@ after them (laravel-rust 0.1.4 to 0.3.0):
   `.in_tz("UTC")?`, never `Timestamp::plus`, which panics on overflow). A `from` past the last day there is lists
   nothing; a `to` on the last day has no upper bound. Test both edges in the package and through every way to the
   same data (HTTP, MCP tool), and look for the same arithmetic in the package's other date filters.
+- **A cleanup deletes only the package's own names; its disks belong to it alone** (laravel-rust 0.4.0). A scheduled
+  prune that deletes "every file no row keeps" on a disk the app configured also deletes the app's files there (a
+  shared `local` disk, or two package disks on one folder). So:
+  - Delete only files named exactly as the package names them, as tight as its generator: fixed folder shape, token
+    length and alphabet, suffixes (`<id>/<stem>-<16 alnum>.sealed`, not "anything ending in `.sealed`"). Remove a
+    folder only when it is empty and named as the package names it. Unit-test the patterns with near misses.
+  - The README (every language) says the disks belong to the package alone and names the shapes the prune deletes.
+  - Refuse to boot when the package's disks overlap, comparing roots the way the framework resolves them: `LocalDisk`
+    resolves a relative root against `App::base_path` (`APP_BASE_PATH`), not the working directory. Use
+    `config.section::<App>().base_path.join(root)`; `std::path::absolute` alone refuses valid setups when the app
+    starts from another directory.
+  - A test puts foreign files (other names, look-alike names, nested folders) on every disk, travels past the age
+    limit, runs the prune and asserts they stay; a counter-proof without the name filter turns it red.
 - **Cut by concern like Laravel:** authentication (login, registration, reset, verification, 2FA — like Fortify) is
   one package, authorization (roles, permissions) another; 2FA reaches too deep into login to be its own package.
 - A test harness that runs one test in a child process must check "1 passed", not only the exit code — a typo in the
@@ -700,6 +713,8 @@ after them (laravel-rust 0.1.4 to 0.3.0):
 - A page prop named like one the application shares (`links` in the starter) → the package's tests pass, and the
   app's `wayfinder:generate` refuses the page. Name props for the package's area (`contact_links`) and run
   `<pkg>:ui`, `wayfinder:generate` and `types:check` in a fresh copy of the starter before a release.
+- A prune that deletes whatever no row keeps, or matches only a suffix → it deletes the app's files on a shared disk;
+  match the package's exact names and refuse overlapping disks at boot (§9).
 - A `[patch]` on `../neighbor` left in `Cargo.toml` → green where the neighbor lies beside it, red in a clean checkout;
   before a push `grep '^\[patch' Cargo.toml` is empty and a clone in an empty folder passes `cargo metadata --locked`.
 
@@ -727,6 +742,7 @@ after them (laravel-rust 0.1.4 to 0.3.0):
 - [ ] Every route that answers with records needs the read ability as well; each tested with every ability but that one (§8).
 - [ ] A holder trait for MCP that returns the app's user: the README shows how `may` answers as the token lets someone act, not only as the browser does (§8).
 - [ ] A writing MCP tool locks the records it names (lower key first, SQLite's lock included) before it asks the app's rights or reads anything else (record lookups only when the arguments fail), the order pinned by a `db::listen` test, and was probed with two calls at once on all four databases with an account that reads its rights from the database, the probe a guarded ignored test that CI runs on every driver (§2).
+- [ ] A cleanup deletes only names shaped exactly like the package's own (near misses tested), the README says the disks are the package's alone, boot refuses overlapping disks resolved against `App::base_path`, and a test with foreign files on every disk proves they stay (§9).
 - [ ] Any deviation from this skill has the maintainer's yes and is listed here.
 - [ ] The plan names the Laravel concept and where Rust does it better.
 - [ ] Public API reads like Laravel: names say the effect, no flag arguments, documented examples.
