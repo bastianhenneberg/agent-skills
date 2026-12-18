@@ -195,6 +195,20 @@ current rows), or lock first and read nothing plain before the lock (a locking r
 `laravel-rust-testing` §6). Postgres takes a fresh snapshot per statement under READ COMMITTED, so it stays green
 there; `laravel-rust-performance` §2.5 holds only under this rule.
 
+**A decision taken before the lock is a decision on old data, also when the read was in the handler** (found in
+review, laravel-rust-authentication 0.17.2 and laravel-rust-permissions 0.9.1). Symptoms: saving the sign-in settings
+through a token, which may only tighten, silently turned back a tightening another admin had just saved (every
+database); and on MySQL a role sync after another admin had just taken a role away reported "no change" and wrote
+neither its event nor its audit entry (MariaDB: `1020`, a `500`). Cause: the state a decision rested on ("is this a
+loosening, does it need sudo?", "may this person grant to that holder?", the "before" of the audit entry) was read
+in the handler or the check, before the action's lock — from the request's memo or with a plain `SELECT`, which on
+MySQL also fixes the snapshot for every later plain read. The lock came later and protected the write, not the
+decision. **Rule:** every read a decision rests on happens inside the transaction, after `lock_for_update` on the row
+it is about; the handler passes the input in and gets the decision back, and decides nothing on a value it read
+itself. A memoized value (`feature::value`, a permission memo) is never "before". **Test:** record the statements with
+`db::listen` and require the lock before the first read of that row; and change the row between the handler's first
+read and the action, then assert the decision and the audit entry followed the new state.
+
 **Get-or-create inside a transaction you don't own: lock one row that is always there** (checked on 0.3.0, Postgres
 17, MySQL 8.4, MariaDB 11.8, SQLite). Symptom: opening "the" conversation of a pair or "the" channel of a project
 fails as a `500` when two do it at once, but only on MySQL/MariaDB, and only when called from an outer transaction such
@@ -985,6 +999,8 @@ and the loser's "remove my file, someone else was first" removes the winner's.
       MySQL/MariaDB the first two rows for one key deadlock on the gap; what fails after the last attempt is retryable.
 - [ ] Every retried transaction's closure decides only on database reads under its lock, never on `feature::value`,
       `auth.user()`, session or cache; a test aborts it once with 40001 and finds all or nothing.
+- [ ] Every decision (loosening or not, sudo needed, grant allowed, audit "before") rests on a read under the
+      action's lock, never on a value the handler or a memo read earlier.
 - [ ] MySQL/MariaDB: no plain read before the lock that a later "difference" depends on; deletes carry their
       condition; a `FOR SHARE` check reads a column outside every index.
 - [ ] A get-or-create that may run inside someone else's transaction (an MCP tool) locks one fixed, always present
