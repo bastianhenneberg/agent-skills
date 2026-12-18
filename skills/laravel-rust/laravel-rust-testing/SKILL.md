@@ -401,7 +401,10 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   test's claim fails at once with `SQLITE_BUSY`: a SHARED→RESERVED upgrade against another RESERVED holder would
   deadlock, so the busy timeout never applies, and WAL only changes the message. Run a package's SQLite job with
   `-- --test-threads=1` and say why next to it (a framework issue, test mode only). Checked against laravel-rust
-  0.3.0.
+  0.3.0. One thread makes it rare, not impossible: the close is still not awaited, and on 0.4.0 a package's SQLite job
+  failed once under load while booting a test (`DELETE FROM refreshed_database` in `refresh_database`, database
+  locked), green on the rerun. Read such a single red at boot as this, rerun once, and count it; don't take it for a
+  failure of the test.
 - **The first database test binary after a rebuild is the one that times out under load.** Every change to the
   application's code changes the slots' fingerprint, so the first test binary that uses the database (alphabetically,
   under `cargo test`) rebuilds every slot it borrows, all its tests at once: `CREATE DATABASE`, drop everything, all
