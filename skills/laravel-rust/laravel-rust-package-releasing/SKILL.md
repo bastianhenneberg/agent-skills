@@ -590,6 +590,16 @@ Everything else (layout, lints, README outline, CHANGELOG, semver, reviews) is a
   `scripts/spelling-exceptions`, one `skip <file>` or `word <word>` per line with its reason above it
   (laravel-rust 0.3.0).
 
+- A lockfile raise of laravel-rust-wayfinder, even a patch, that leaves the package's checked-in
+  `resources/js/wayfinder` alone → the test comparing them fails with "out of date: run `wayfinder:generate`"
+  (0.4.1 changed the generated `build` in `index.ts` to encode a leading `//`). Regenerate them with the package's
+  bless switch in the same commit as the lockfile.
+- Vendored framework skills refreshed file by file, or only the `SKILL.md`s → stale scripts stay (`docs-path.sh` beside
+  laravel-rust 0.4.0's `docs-path.mjs`). Replace each framework skill folder whole from the framework's tag and check
+  `diff -r` is empty; leave third-party skills (`skills-lock.json`) alone. `docs-path.mjs` prints with `console`, so
+  oxlint's `no-console` refuses it under `.agents/skills` and the `.claude/skills` link: put both into
+  `lint.ignorePatterns` with the reason, as an application from the starter does (checked with laravel-rust 0.4.0).
+
 ## Review checklist
 
 - [ ] README follows the §3 outline: six install steps, `<pkg>:ui` sentence and shadcn list at Install, Updating, "Without Inertia" example; README.de.md says the same.
