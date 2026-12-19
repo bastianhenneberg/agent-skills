@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-security
-description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, lockout, credential stuffing), second-factor and recovery-code storage, one check per path (side paths, field listeners, security stamps, ending sessions and remembered browsers, one lock order, the log in the change's transaction), untrusted request data (host/IP fallbacks, values that follow the host, on-demand certificate gates, derived database connections, DNS answers), tenant and provisioning database roles and child process environments, routes hidden like an unknown path, secrets in logs, `Debug` and error texts, constant-time comparison, code a package generates, admin/MCP tools that change accounts, look-alike names, uploads, downloads of personal data, security headers and a strict nonce CSP, passkeys, Reverb channels. Use when building or reviewing sign-in, registration, reset, 2FA, rate limits, access gates, API tokens and OAuth grants, account-changing admin or MCP tools, tenant provisioning, response headers/CSP, real-time channels, or anything that logs request or mail data.
+description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, lockout, credential stuffing), second-factor and recovery-code storage, one check per path (side paths, field listeners, security stamps, ending sessions and remembered browsers, one lock order, the log in the change's transaction), untrusted request data (host/IP fallbacks, values that follow the host, on-demand certificate gates, derived database connections, DNS answers), tenant and provisioning database roles, child process environments and restoring a dump as the app's role, routes hidden like an unknown path, secrets in logs, `Debug` and error texts, constant-time comparison, code a package generates, admin/MCP tools that change accounts, look-alike names, uploads, downloads of personal data, security headers and a strict nonce CSP, passkeys, Reverb channels. Use when building or reviewing sign-in, registration, reset, 2FA, rate limits, access gates, API tokens and OAuth grants, account-changing admin or MCP tools, tenant provisioning, response headers/CSP, real-time channels, or anything that logs request or mail data.
 ---
 
 # Laravel Rust: security traps
@@ -587,6 +587,22 @@ JOIN pg_roles g ON g.oid = m.grantor WHERE m.member = 'provisioner'::regrole`.
 **Reading `std::env` directly is right here.** `writing-laravel-rust-apps` puts environment access in `src/config/`,
 and for settings that holds. A child process's environment is an allowlist built from the parent's real environment
 (`std::env::vars()` filtered by name), not configuration; build it next to the spawn and say why in a comment.
+
+### 4.8a A dump of the app's database restored as a superuser runs the app's code as that superuser
+
+**Symptom:** a helper script loads a dump into a throwaway database as `postgres` (`createdb`, then `pg_restore
+--no-owner | psql`) only to read something out of it. The real restore runs as the app's role, and every test is green.
+Yet a function the app made in its own database, used in a `CHECK`, runs with superuser rights while the data is
+loaded, and `COPY … TO PROGRAM` gives a shell as `postgres`.
+**Cause:** loading the data evaluates `CHECK` constraints with the rights of the role that loads. With `--no-owner`
+that role also owns the tables, so expression indexes built during the load run as it too. `--no-owner` only changes
+who owns the objects afterwards; it protects nothing.
+**Rule:** treat every dump of an app's database as written by the app, also a `before-restore` dump. Make the database
+with `createdb -O <app>` as `postgres`, then load and read it as `<app>`; only `dropdb` stays with `postgres`.
+Otherwise a taken-over app crosses the line between the apps through the restore.
+**Probe:** the app's role makes a function that writes a file only when `current_setting('is_superuser') = 'on'`, used
+in a `CHECK` on one of its tables. Dump it, restore it as `postgres`: the file appears (`uid=…(postgres)`). Restore it
+as the app's role: no file, same data. (PostgreSQL 18.)
 
 ### 4.9 A DNS answer is data from outside: check each record's name
 
@@ -1295,6 +1311,7 @@ the member the session names.
 - [ ] Tenant and provisioning roles: the central database, `postgres` and `template1` closed to `PUBLIC`, and
       checked by the code before a tenant is made; the provisioning URL guarded like a superuser's: never in `.env`
       (a child reads it back despite `remove_env`), a tenant's process refuses to boot when it sees it.
+- [ ] Every dump of an app's database is restored as the app's role, also into a throwaway database.
 - [ ] No secret inline in a statement whose text reaches an error; only `DatabaseError` words reported.
 - [ ] A clean-up that destroys decides on what it read after its lock, in the lock's transaction.
 - [ ] A security log entry that makes a change visible is written in the change's transaction, on every path.
