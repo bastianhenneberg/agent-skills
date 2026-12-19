@@ -391,6 +391,9 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
 - Assert the exit code **and** that nothing else was printed: `.assert_exit_code(1)` plus
   `.assert_error_output_missing("panic")`. `assert_failed()` alone passed a command whose `laravel::abort(1)` printed
   "`1` isn't an HTTP status code" after its own message.
+- **`console.success(..)` and `console.error(..)` go to stderr.** `assert_output_contains` reads stdout only, so a
+  command that printed exactly the expected success line still fails it ("expected stdout to contain …", stdout
+  empty). Assert those lines with `assert_error_output_contains`. Checked against laravel-rust 0.3.0.
 - Run it as a script would: `app.command_args(["users:create", email, "--no-interaction"])` must create nothing;
   `expects_question(..)` covers the interactive way.
 - **A package's test binary doesn't discover commands defined in the test itself.** A `#[command]` in `tests/common`
