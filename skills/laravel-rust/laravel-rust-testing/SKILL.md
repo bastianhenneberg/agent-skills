@@ -119,7 +119,10 @@ The most common failure in our reviews was not a bug in code but a test that sta
   that only compared the code stayed green on the old versions, where the call reached the lookup. Assert the message
   too, and pick a tool the token may call. Checked with laravel-rust-mcp-access 0.10.1 and rmcp 3.15.
 - **A boundary needs a case on the boundary:** "kept for 365 days" tested at ±1 minute survives `lt` → `le`. Freeze
-  time and add the entry exactly at the cut-off when the edge matters.
+  time and add the entry exactly at the cut-off when the edge matters. Compute the cut-off from the clock the code
+  reads: `app.freeze_second()`, then `laravel::now().timestamp().plus(12.months())`. Taken from `Timestamp::now()`,
+  the test's "exactly at the limit" lands a few microseconds under the code's limit, and a `>` → `>=` mutation stays
+  green (laravel-rust 0.4.0).
 - **A test that guards configuration must run the path that reads it**: the app opens its DB connection only
   on the first query, so "boots on SQLite" plus `GET /up` proves nothing. Run `db::query!("SELECT 1")`.
 - **Don't fake the input of the thing under test**: a log-target filter tested with a hand-written
@@ -391,9 +394,10 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
 - Assert the exit code **and** that nothing else was printed: `.assert_exit_code(1)` plus
   `.assert_error_output_missing("panic")`. `assert_failed()` alone passed a command whose `laravel::abort(1)` printed
   "`1` isn't an HTTP status code" after its own message.
-- **`console.success(..)` and `console.error(..)` go to stderr.** `assert_output_contains` reads stdout only, so a
-  command that printed exactly the expected success line still fails it ("expected stdout to contain …", stdout
-  empty). Assert those lines with `assert_error_output_contains`. Checked against laravel-rust 0.3.0.
+- **`console.success(..)` and `console.error(..)` go to stderr**, as do `info`, `step` and `warn`.
+  `assert_output_contains` reads stdout only, so a command that printed exactly the expected success line still fails it
+  ("expected stdout to contain …", stdout empty). Assert those lines with `assert_error_output_contains`. Checked
+  against laravel-rust 0.3.0 and 0.4.0.
 - Run it as a script would: `app.command_args(["users:create", email, "--no-interaction"])` must create nothing;
   `expects_question(..)` covers the interactive way.
 - **A package's test binary doesn't discover commands defined in the test itself.** A `#[command]` in `tests/common`
