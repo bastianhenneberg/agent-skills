@@ -90,6 +90,14 @@ The most common failure in our reviews was not a bug in code but a test that sta
   the same id: rollbacks don't reset sequences, so whether they match depends on which tests ran before — green
   locally, red in CI (`left: 1, right: 5`). Counter-proof such a test by creating a few rows before it. Creating in a
   loop until the ids match is order-independent too, but costs as many inserts as the sequences are apart.
+  One such test covers one query: every query that filters by the kind needs its own. A test for who was in the room
+  (`read_by`) stayed red without its kind filter, while the access rule beside it (`member_kind` in the host check)
+  could be dropped with the whole suite green: an agent with a host's id would read what the host may. List the
+  filters (`rg '_kind").eq'`) and drop each one alone. (laravel-rust 0.4.0)
+- **"Once for each X" needs at least two X in the test.** An event or log entry sent once per record a search
+  returns, tested with one record and several lines of it, catches "once per line" but not "once for all": with one
+  record both are one. Give the test two records and assert the count and each id; counter-prove with only the first
+  kept (`truncate(1)`) and without the dedup. (laravel-rust 0.4.0)
 - **`assert_json` checks that the answer contains the expected JSON, not that it equals it:** objects may have more
   keys, lists match item by item from the first and may have more items. `assert_json(json!([]))` is therefore green
   for every list — a "no longer listed" test passed against the code that still listed. For "empty" or "exactly
