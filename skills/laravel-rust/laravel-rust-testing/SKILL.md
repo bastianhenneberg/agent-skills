@@ -914,6 +914,12 @@ Tests are not enough; look at the running app. What makes an E2E check count:
 - A deletion answer ("ok") is no proof; check the effect (count before/after, 404 per id).
 - **Hidden records:** prove "not visible" on every list, filter, count and page text *and* in the page's props
   (`data-page`), for a seeded record that has a name and an action in the log — an empty table proves nothing.
+- **A browser `fetch` with `x-inertia` needs the version.** An access check like `fetch(url, { headers:
+  { 'x-inertia': 'true' } })` without `X-Inertia-Version` gets `409` for everyone, before any policy runs (2.4), so a
+  stranger's "404" reads as a failure and a broken guard would look the same. Fetch without `x-inertia`, or send the
+  page's version (`JSON.parse(document.querySelector('script[data-page]')?.textContent || document.querySelector('#app')
+  .dataset.page).version`). Then run the same request as someone who may see it: a search that returns `[]` for the
+  stranger proves nothing until a permitted user gets hits for the same words (checked against laravel-rust 0.4.0).
 - **A throwaway stack without a host server:** run the app's own binary in a container (`archlinux:latest` matches
   the host's glibc), the clone mounted read-only at `/app`, `--tmpfs /app/storage`, `--env-file` from a `.env` made by
   `key:generate` out of `.env.example`, only `DATABASE_URL` and `APP_URL` overridden — that also proves "starts with
