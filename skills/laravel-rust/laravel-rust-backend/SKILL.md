@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-backend
-description: Backend patterns and traps for Laravel for Rust apps beyond the starter skills — i64 ids, one action per operation shared by handler, console and MCP, stale models after query updates, transactions and row locks (rules across rows, get-or-create in someone else's transaction, retried transactions and what the request remembers, MySQL snapshots and index-only locks), unique checks, migrations that move or rename data, enum columns with unknown values, input structs (left-out fields, format rules, unknown enum values), runtime module switches as typed feature flags, per-user and per-mail language with laravel-rust-localization (scopes, cookies, plurals, background tasks), mail and job timeouts, the context per database, errors whose headers exist only after the response boundary, console commands, WebSockets, and error pages rendered after all middleware. Use when writing handlers, actions, models, migrations, input structs, feature flags, localization, mail, jobs, console commands or fallback routes.
+description: Backend patterns and traps for Laravel for Rust apps beyond the starter skills — i64 ids, one action per operation shared by handler, console and MCP, stale models after query updates, transactions and row locks (rules across rows, get-or-create in someone else's transaction, retried transactions and what the request remembers, MySQL snapshots and index-only locks), unique checks, migrations that move or rename data, enum columns with unknown values, input structs (left-out fields, format rules, times from input that overflow, unknown enum values), runtime module switches as typed feature flags, per-user and per-mail language with laravel-rust-localization (scopes, cookies, plurals, background tasks), mail and job timeouts, the context per database, errors whose headers exist only after the response boundary, console commands, WebSockets, and error pages rendered after all middleware. Use when writing handlers, actions, models, migrations, input structs, feature flags, localization, mail, jobs, console commands or fallback routes.
 ---
 
 # Laravel Rust: backend patterns and traps
@@ -478,6 +478,18 @@ one mistake.
 **Rule:** where the wording matters, replace the field's error after `request.parse()`: take the `InvalidInput`,
 rebuild it with your message under that field and the others unchanged. Test the body and the query with the same
 wrong value and assert the same message.
+
+### 4.4 A time from input plus a span can leave jiff's range and panic (checked on 0.4.0)
+
+**Symptom:** a meeting planned for the year 9999 is accepted and stored. The scheduled sweep then panics on that row
+on every run, while it computes "start + 24 hours".
+**Cause:** `plus`/`minus` on a `Timestamp` or a date panic when the result leaves the years -9999 to 9999 (the
+framework's docs say so and point to `checked_add` for user input). A date rule that checks the format lets such a
+year through, and the overflow happens later, far from the request, in a job or a scheduled task.
+**Rule:** bound every time from input where it is validated, to the range the product means (e.g. at most 12 months
+ahead), with a message at the field. Where stored rows may predate the bound, cap the value before computing with it
+(`min(starts_at, created_at + 12 months)`), or use `checked_add` and treat the error as "out of range". Test the year
+9999 through every caller (form and MCP): invalid input, no 500, and the scheduled task still runs.
 
 ## 5. Feature flags, modules, settings
 
@@ -1016,6 +1028,7 @@ and the loser's "remove my file, someone else was first" removes the winner's.
 - [ ] No `serde(flatten)` on inputs; normalization in the action when not going through `Valid<T>`.
 - [ ] Built-in format rules (`hex_color` and the like) matched to the column and the promised shape; the longest and
       shortest accepted form tested through every caller, none answers 500.
+- [ ] Times from input bounded where they are validated; time arithmetic on stored input capped or `checked_add`.
 - [ ] A rule that lets unknown shapes through as text sits next to the printable-text rule; NUL and bidi tested.
 - [ ] Update inputs: left out = unchanged (`Option`/`Sometimes`), no `serde(default)` on bools, no `None` reinterpreted
       in the handler; logs show effective values.
