@@ -292,6 +292,13 @@ in an app whose session config differs (`.with_envs([("SESSION_PATH", "/app")])`
 header of both the set and the removal (`cookie.split("; ").any(|a| a == "Path=/")`). Print the raw header once with
 and without the call to tell the two apart.
 
+- **A real local server in a test never sees the request.** The HTTP client is faked in `#[laravel::test]`: a
+  request no pattern matches gets an empty `200` and never reaches the network. A test that starts a
+  `TcpListener` and calls it through the client gets an empty body (a stream that ends at once) while the server
+  waits forever, so it looks like a parser bug. Let the address through:
+  `let _http = client::fake().allow_stray_requests([format!("{local}/*")]);`, and counter-prove that the server
+  answered (without the line, the test must fail). Checked against laravel-rust 0.4.0.
+
 ## 3. Query budgets
 
 Count queries per page in a test, not in the shared database log:
@@ -404,7 +411,9 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   0.3.0. One thread makes it rare, not impossible: the close is still not awaited, and on 0.4.0 a package's SQLite job
   failed once under load while booting a test (`DELETE FROM refreshed_database` in `refresh_database`, database
   locked), green on the rerun. Read such a single red at boot as this, rerun once, and count it; don't take it for a
-  failure of the test.
+  failure of the test. Under load it is not rare: at a load of 9-13, 4 of 7 runs of the same code went red, each with
+  one to four tests in a row that the change didn't touch. Compare with the last release under the same load before
+  blaming the change.
 - **The first database test binary after a rebuild is the one that times out under load.** Every change to the
   application's code changes the slots' fingerprint, so the first test binary that uses the database (alphabetically,
   under `cargo test`) rebuilds every slot it borrows, all its tests at once: `CREATE DATABASE`, drop everything, all
