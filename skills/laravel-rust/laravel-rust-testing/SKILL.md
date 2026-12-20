@@ -338,6 +338,13 @@ pub fn count_queries() -> Arc<AtomicUsize> {
   Prove a retry by a counter-proof with one attempt, not by the listener. Checked against laravel-rust 0.3.0.
 - `acting_as` loads the user without SQL; what you count is middleware + handler.
 - Name the budget in the test (`a_page_costs_at_most_one_query_more`) so a new N+1 turns it red.
+- **List the endpoints from the handlers, not from the route names.** A route can answer a page or JSON by the
+  request's `Accept` (a handler branching on `request.wants_json()`, as a package's conversation view does): it needs a
+  page budget *and* a JSON budget, and a list of "the JSON routes" read off the router misses it. Grep the handlers
+  (also a package's) for `wants_json` before calling the list complete. Checked against laravel-rust 0.3.0.
+- **The second, larger data set must grow what an N+1 would scale with, for each budgeted endpoint.** More messages
+  in a conversation written by the same two people prove nothing about a query per author on that conversation's
+  list; let new authors write in the very record the budget reads.
 - Exact budgets (`used != budget`) catch both a new query and a saving nobody wrote down; count the second visit, so
   defaults a first visit stores don't count.
 - **Turn the session cleanup lottery off for every test app.** With `SESSION_DRIVER=database` the session middleware
