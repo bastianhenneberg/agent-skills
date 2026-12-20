@@ -195,6 +195,10 @@ effect over HTTP.
 GCRA buckets refill with elapsed time. Before "n allowed, n+1 refused" call `app.freeze_time()`; prove the refill
 with `app.travel(1.seconds())`. See `laravel-rust-security` §1.
 
+This holds for the `Throttle` middleware too (checked against laravel-rust 0.4.0): a route limit of n per span gives
+one request back every span/n (120 a minute: every 0.5 s), and there is no window, so crossing a minute boundary
+changes nothing. Don't explain a stray 200 with a window boundary; look for elapsed time.
+
 Forgetting it shows up only under load: 30 per minute give a try back every 2 s, and when 31 requests with password
 hashing take longer, the last one gets 202 instead of 429 — green alone, red on a busy CI host. Find them all at
 once: every test with a request loop and a `429`/"wait" assertion but no `freeze`/`travel` (10 in one package).
