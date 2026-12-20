@@ -125,6 +125,11 @@ rows stay out. Prove the test by putting the list back and watching it fail.
   `elapsed`, `location`, `bindings` (values `None` by default). Count with 1 and with 50+ rows per list: an N+1 shows as
   a count that grows with the rows. Prove the counter by planting one (`Model::find_or_fail` inside the list loop) and
   watching the count jump.
+- **A second data state must grow what an N+1 would key on.** More rows of the same two authors hide a per-author N+1:
+  the second state adds authors (or pinners, conversations: whatever the endpoint would load one by one). Prove the
+  test can see it: plant an N+1 that fires only past the first two keys (one `find_or_fail` per key in `.skip(2)`), so
+  the first state stays green and the second turns red; the same probe against the old test stays green there. In a
+  package, plant the probe in a throwaway copy through `[patch.crates-io]`, never in its tree.
 - **Traces:** a trace collector that stores per-request summaries (queries, duration, status) and spans with
   `db.query.text` lets you read counts after clicking a page; keep summaries computed at write time — recomputing from
   a truncated trace under-counts.
@@ -250,6 +255,7 @@ entry **and** in the module that picks frames: a `vi.mock` counter only notices 
 - [ ] Query count, response time, bundle size reported for every changed page.
 - [ ] Budget test per page; no N+1 (`.with`, `with_count`, `#[laravel::once]`); no `feature::all()` on guest requests
       — including middleware of token-checked endpoints, which runs before the token check.
+- [ ] Each budget's second data state grows the key an N+1 would load by, proven with a probe past the first keys.
 - [ ] A set of rows saved by difference (one delete, one multi-row insert); "new" computed against the rows the table
       holds, every stored/given combination tested.
 - [ ] No condition built from an ID list read from a table that can grow; hiding by a shared property, tested with
