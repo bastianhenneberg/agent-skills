@@ -603,6 +603,63 @@ Otherwise a taken-over app crosses the line between the apps through the restore
 **Probe:** the app's role makes a function that writes a file only when `current_setting('is_superuser') = 'on'`, used
 in a `CHECK` on one of its tables. Dump it, restore it as `postgres`: the file appears (`uid=…(postgres)`). Restore it
 as the app's role: no file, same data. (PostgreSQL 18.)
+**Not a wall:** loading as `postgres` with `SET ROLE <app>` or `SET SESSION AUTHORIZATION <app>` in front changes
+nothing: the dump's code runs `RESET ROLE` / `RESET SESSION AUTHORIZATION` and is superuser again (probe: both write
+the file). The session's *signed-in* role is what counts. The same holds for every read as `postgres` in an app's
+database: `SELECT … FROM tenants` as `postgres` finds a view `postgres.tenants` the app made first (search path
+`"$user", public`) and runs it as the superuser. Read as the app's role.
+**A tenant whose password the script doesn't hold** (multi-tenant: it is encrypted with the app's key): sign in as a
+role made for that one load: `LOGIN`, nothing else, `VALID UNTIL` an hour ahead, a `COMMENT` that marks it as yours,
+`GRANT <tenant> TO it WITH INHERIT TRUE, SET TRUE`, then `SET ROLE <tenant>` and load in one transaction; afterwards
+`REASSIGN OWNED BY it TO <tenant>; DROP OWNED BY it` in the database, `DROP ROLE`. Without INHERIT a dump whose code
+resets the role fails with "permission denied for schema public". Name it so no tenant can be called that (`<app>__…`
+when slugs start with a letter or digit), stop when a role of that name lacks your mark, and drop a marked leftover of
+a killed run first. Hand the server only the SCRAM-SHA-256 verifier, computed client-side (RFC 5802/7677: 4096
+iterations, 16-byte salt; it equals what `psql \password` stores for the same salt), so `log_statement = all` or an
+error never logs the password; the password reaches `psql` through `PGPASSWORD`, never argv. The secret is not the
+limit, though: the role may set its own password (`ALTER ROLE CURRENT_USER PASSWORD …`, probed), so a dump's code can
+leave a way in. What bounds it is `VALID UNTIL` and that it holds no more than the tenant's rights.
+**Clean up against the tenant:** the tenant owns its database, and its code, as the dump loads, may set `role` or
+`default_transaction_read_only` for it (`ALTER DATABASE … SET`), revoke its own `CONNECT` or set `CONNECTION LIMIT 0`,
+then `RESET ROLE` and make a table as the load's role. (`ALLOW_CONNECTIONS false` it can't: PostgreSQL refuses it for
+the current database, and a tenant reaches no other.) The clean-up as `postgres` in that database then fails or runs
+as the tenant, `DROP ROLE` fails, and under `set -e` a failing step ends an `EXIT` trap before it restarts the app.
+So: find the databases by owner (`pg_has_role(<role>, datdba, 'MEMBER')`), not by `CONNECT`: a tenant can't change
+its database's owner or make one; connect with startup options, which go before database settings
+(`PGOPTIONS='-c role=none -c default_transaction_read_only=off -c statement_timeout=0 -c lock_timeout=0 -c
+transaction_timeout=0'`); first `NOLOGIN`, then end the role's sessions a killed run left (`pg_terminate_backend`);
+and write the trap's step as `clean_up || echo … >&2`. Before reading or loading a tenant's database, set it back as
+it was made (`ALTER DATABASE … RESET ALL`, `WITH CONNECTION LIMIT -1 IS_TEMPLATE false`, `GRANT CONNECT` to the
+owner): a dump without `--create` carries none of that, and otherwise one tenant stops the restore of every tenant
+after it. (PostgreSQL 18.7.)
+**Dumping stays fine:** `pg_dump` as `postgres` runs none of the app's code (search path `''`, `COPY` without
+triggers, views not executed, `restrict_nonsystem_relation_kind` since 17.0/16.4); probed with a view, `DEFAULT`,
+generated column, statement trigger, forced RLS policy, expression index and materialized view (PostgreSQL 17.12,
+18.7). But a database's settings hold for its session: with `ALTER DATABASE … SET role = <owner>` it reads as the owner,
+and one table with `FORCE ROW LEVEL SECURITY` stops it ("query would be affected by row-level security policy"); under
+`set -e` the nightly backup of every tenant after it and the upload go with it. Start every `pg_dump` as `postgres`
+with the same `PGOPTIONS`, and let one tenant's failed dump fail the backup at the end, by name, not stop the others.
+
+### 4.8b A folder a package writes sensitive files to must not be one the app serves
+
+**Symptom:** a package lets the app choose a folder for sensitive files (dumps of deleted tenants, say) and sets it to
+`0700` on every write. An app that names `public/…`, `storage/app/public/…` (the default `public` disk, mounted at
+`/storage`) or any local disk with a `mount` gets those files served over HTTP; with `""`, `.` or `..` the `0700` hits
+the app's own base path.
+**Cause:** Laravel for Rust serves `public/` and every `LocalDisk` with a `mount` from the application process itself
+(the `public` disk to anyone, a non-public mount through signed URLs). The process that writes the files is the one
+that serves them, so `0700` keeps no one out.
+**Rule:** refuse at boot (`laravel::Error::msg`, see `laravel-rust-packages`) a folder that is the base path or above
+it, `storage` itself, or inside `public_path("")` or inside the root of any `DiskConfig::Local` with `mount.is_some()`
+read from `config.filesystems.disks`; don't hard-wire disk names. Resolve like the framework
+(`config.app.base_path.join(folder)`, disk roots the same way), then `std::path::absolute`, fold `.`/`..` lexically,
+and `canonicalize` the longest existing prefix (`ancestors().find_map(canonicalize)`, then append the rest), so links
+such as `public/storage → storage/app/public` or a deploy's `current → releases/<rev>` and `storage → shared/storage`
+are followed. Say in the docs that a link made later, or one that points nowhere yet, can't be seen.
+**Test:** each refused case; a folder of its own and a disk without a `mount` (both boot); the link case; a deploy
+layout through links (boots with the default folder). A counter-proof without the `canonicalize` step turns the link
+test red. Such a refusal stops apps that ran before: ship it in a patch release only as a security fix, with an
+Upgrading note that quotes the messages. (laravel-rust 0.4.0.)
 
 ### 4.9 A DNS answer is data from outside: check each record's name
 
@@ -1311,7 +1368,11 @@ the member the session names.
 - [ ] Tenant and provisioning roles: the central database, `postgres` and `template1` closed to `PUBLIC`, and
       checked by the code before a tenant is made; the provisioning URL guarded like a superuser's: never in `.env`
       (a child reads it back despite `remove_env`), a tenant's process refuses to boot when it sees it.
-- [ ] Every dump of an app's database is restored as the app's role, also into a throwaway database.
+- [ ] Every dump of an app's or tenant's database is loaded signed in as its role (or a role made for that load), never
+      as `postgres` with `SET ROLE`; every read in such a database as its role too. The clean-up after it survives the
+      tenant's own database settings, and an `EXIT` trap under `set -e` goes on when a step fails.
+- [ ] A folder a package writes sensitive files to is refused at boot when it is the base path, `storage`, inside
+      `public` or a local disk with a `mount`, with links followed before `..` is folded.
 - [ ] No secret inline in a statement whose text reaches an error; only `DatabaseError` words reported.
 - [ ] A clean-up that destroys decides on what it read after its lock, in the lock's transaction.
 - [ ] A security log entry that makes a change visible is written in the change's transaction, on every path.

@@ -636,15 +636,45 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   the test's transaction locks row B, the request locks A and waits for B, and once `pg_stat_activity` shows the wait
   the test locks A; Postgres cancels the request (`40P01`, contention), which retries. Skip the test on other drivers
   (`db::default_connection()?.driver() != db::Driver::Postgres`). Checked against laravel-rust 0.3.0.
-- **A holder that waits until the other side waits reads `pg_locks`, not `pg_stat_activity`, or clears the snapshot.**
+- **Wait for evidence that the other side waits, never for a fixed time.** Symptom: a race test holds a row lock in
+  a second connection, starts the request, sleeps a fixed time (500 ms), then commits. Under load the request reaches
+  the lock only after the commit: the test stays green without proving the lock (toothless), or a sleep "until the
+  worker ended" is too short and the test turns red. Cause: a fixed sleep guesses the order. `db::listen` can't prove
+  the wait either: its callback runs after each *successful* statement, so only after the lock was granted. Rule:
+  from a third connection **outside any transaction** poll for a waiter, bounded (10 s), then commit the holder, and
+  assert that the wait was seen; commit even when it wasn't, so the request can't hang:
+
+  ```rust
+  let watcher = common::server(db).await; // a connection of its own, no transaction
+  let mut waited = false;
+  for _ in 0..1000 {
+      let waiting = watcher
+          .query(AssertSqlSafe(
+              "SELECT count(*) FROM pg_stat_activity \
+               WHERE datname = current_database() AND wait_event_type = 'Lock'",
+          ))
+          .scalar::<i64>()
+          .await?;
+      if waiting > 0 {
+          waited = true;
+          break;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  holder.commit().await?; // also when nothing waited, so the request ends
+  assert!(waited, "the request never waited for the row lock");
+  ```
+
   Inside one transaction Postgres answers every read of `pg_stat_activity` from the snapshot taken at the first one,
-  until the transaction ends. Symptom: a holder that polls "until the other request waits for my lock" never sees the
-  waiter and runs into its own time limit, although a second `psql` shows the request waiting. Poll
-  `SELECT COUNT(*) FROM pg_locks WHERE NOT granted` (live, no snapshot), or run `SELECT pg_stat_clear_snapshot()`
-  before each poll. A race test that only sleeps before it lets go proves nothing: counter-prove it with the guard
-  removed and the competing request made 400 ms slower; it stays green, because the two never met. Require that a
-  waiter was seen (fail after a few seconds without one), so a late competitor turns the test red. Checked against
-  laravel-rust 0.3.0 on PostgreSQL 18.
+  until the transaction ends: a holder that polls it itself never sees the waiter and runs into its own time limit,
+  although a second `psql` shows the request waiting. A holder that has to poll reads
+  `SELECT COUNT(*) FROM pg_locks WHERE NOT granted` (live, no snapshot) or runs `SELECT pg_stat_clear_snapshot()`
+  before each poll. For a process (a worker, a child), let it note its end (a marker file written after the child
+  exits) and wait for that, bounded. Measure a time window from a time the system recorded (the start's second written
+  into the marker), not from `Timestamp::now()` at assertion time. Counter-proofs: without `lock_for_update` the test
+  turns red; with the guard removed and the competing request made 400 ms slower it must turn red too (a sleep-only
+  test stays green there, because the two never met). Checked against laravel-rust-database 0.4.0 on PostgreSQL
+  (`pg_locks` against laravel-rust 0.3.0 on PostgreSQL 18).
   On MySQL and MariaDB a prepared statement waiting for a row lock is missing from `innodb_trx`/`innodb_lock_waits`
   (on MariaDB 11.8 from every lock table). Count waiters in `information_schema.processlist WHERE db = database() AND
   id <> connection_id() AND command IN ('Query', 'Execute') AND time >= 1`. Besides the end state, a race test asserts
