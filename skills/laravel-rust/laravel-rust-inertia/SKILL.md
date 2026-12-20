@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-inertia
-description: Inertia v3 + React + Tailwind 4 + shadcn traps in Laravel for Rust apps that the starter's inertia-frontend skill doesn't cover — toasts via flash, success vs navigate, props shadowing shared props, prefetch and server side effects, props in browser history and encrypted history over plain HTTP, a proxy's 502 shown as a dialog, an offline copy kept by a service worker, useForm defaults and unsent checkboxes, 409 redirects, records deleted while open, date fields, focus and focus rings, lazily loaded parts that fail, shadcn and Tailwind setup, vite-plus, and page-prop TypeScript generated with ts-rs. Use when building or reviewing pages, forms, toasts, shared props, layouts, lazy parts and error boundaries, service workers, typed page props, or the frontend build.
+description: Inertia v3 + React + Tailwind 4 + shadcn traps in Laravel for Rust apps that the starter's inertia-frontend skill doesn't cover — toasts via flash, success vs navigate, props shadowing shared props, shared props skipped for JSON and a root view that copes, prefetch and server side effects, props in browser history and encrypted history over plain HTTP, a proxy's 502 shown as a dialog, an offline copy kept by a service worker, useForm defaults and unsent checkboxes, 409 redirects, records deleted while open, date fields, focus and focus rings, lazily loaded parts that fail, shadcn and Tailwind setup, vite-plus, and page-prop TypeScript generated with ts-rs. Use when building or reviewing pages, forms, toasts, shared props, layouts, lazy parts and error boundaries, service workers, typed page props, or the frontend build.
 ---
 
 # Laravel Rust: Inertia frontend traps
@@ -101,6 +101,23 @@ A page's own `theme` (object) replaced the shared `theme` (string); the root vie
 prop named like a field of the `SharedProps` struct or `errors`. Props a middleware shares next to that struct (the
 localization package's) aren't checked: where the root view reads one, test it on every page that has own props
 (`assert_see_html(r#"data-theme="…""#)`).
+
+### 2.2a Shared props skipped for JSON requests: the root view must not need them
+
+The Inertia middleware runs `share()` before every answer of the `web` stack, also when the handler answers JSON and
+no page is rendered (laravel-rust-http 0.4.0). In a search that asks the server on every keystroke this cost 3 of 11
+queries per request, so the app returns empty shared props when `request.wants_json()`. Inertia visits, prefetch and
+partial reloads send `Accept: text/html, application/xhtml+xml` with `X-Inertia`, so `wants_json()` is false for them
+and they keep the frame.
+**Trap:** a request that wants JSON can still end on a page, a JSON request to a page route or a JSON `PUT` that is
+redirected to one. The server then renders the root view without the shared props, and minijinja (`SemiStrict`)
+answers 500, "undefined value (in app.html:2)", where `app.html` reads `page.props.locale` or
+`page.props.auth.user.appearance` unguarded.
+**Rule:** when shared props can be left out, make the root view robust: `lang`/`dir` from the template functions
+`locale()`/`dir()` of laravel-rust-localization, `data-theme` only when `page.props.theme is defined`, `appearance` only
+after `page.props.auth and page.props.auth.user`. Test both ways: JSON without the frame, and an Inertia visit with it.
+`TestRequest::json()` also sends `Accept: application/json`; a test that stands in for a form and then checks the
+frame must send the Inertia headers the browser sends. (laravel-rust 0.4.0.)
 
 ### 2.3 Prefetch and server side effects don't mix
 
@@ -531,6 +548,7 @@ before and after with `jq -S 'del(.version)'`.
 - [ ] A record deleted meanwhile leads Inertia requests back to its list with a toast; plain GET stays 404.
 - [ ] DOM state from props updates on `navigate` **and** `success`.
 - [ ] No page prop shadows a shared prop the root view reads.
+- [ ] Shared props skipped for `wants_json()`; the root view reads no shared prop unguarded; both ways tested.
 - [ ] No `prefetch` on links whose visit has a server side effect.
 - [ ] Pages with a stricter `Referrer-Policy` are left by full page loads only (plain links, 409 redirects).
 - [ ] Behind a proxy, 502/504 count as no connection (Inertia `onHttpException`, service worker); the app's own 500/503 stay visible.
