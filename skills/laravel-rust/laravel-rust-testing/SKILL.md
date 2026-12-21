@@ -365,6 +365,9 @@ pub fn count_queries() -> Arc<AtomicUsize> {
   the warm-up step and the counted one. Symptom: the budget is off by one or two in roughly one run of a few hundred,
   green on retry. Call `app.freeze_time()` at the start of the test, and counter-proof with `app.travel(1.minute())`
   before the counted step, which must turn it red. Checked against laravel-rust 0.3.0.
+- **Reload the user between the warm-up and the counted request** (§2.1). The test's instance is stale after the
+  warm-up, so middleware that compares against it (remembering the last visited section) writes again in the counted
+  step, a query production never runs. Checked against laravel-rust 0.4.0.
 - **Wait for work after the answer by its last statement, never by a fixed sleep.** A handler that answers first and
   works afterwards (a mail sent only for a known address, a log written after the response) keeps running while the
   test goes on. A `sleep(50.milliseconds())` before the listener starts is enough on a quiet machine and too short
