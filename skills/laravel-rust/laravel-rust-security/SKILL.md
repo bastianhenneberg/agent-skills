@@ -1222,6 +1222,15 @@ A text format with line rules (vCard: CRLF, folding at 75 octets) breaks on the 
 U+2028, NUL, escapes, bidi, a 4-octet character at a fold) against a second parser, and count `BEGIN:` lines: exactly
 one. (laravel-rust 0.3.0.)
 
+### 9.9 A service worker only for the visitors it serves
+
+A privacy notice said guests' browsers keep only a session and an XSRF cookie, yet a guest page left a registered
+service worker and a Cache Storage of build assets: the frame registered the worker on every Inertia page, signed in
+or not. Register a worker only for the visitors it serves (`page.props.auth.user` set, when it exists for
+notifications or offline data), and unregister it on sign-out. Check claims about the device's storage in the running
+browser (`navigator.serviceWorker.getRegistrations()`, `caches.keys()`, local and session storage, `set-cookie`
+headers), not from the feature's code. (laravel-rust 0.4.0.)
+
 ## 10. Passkeys (WebAuthn, webauthn-rs 0.6)
 
 Checked with **webauthn-rs 0.6.2** and laravel-rust-authentication 0.4.0.
