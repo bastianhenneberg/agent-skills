@@ -183,6 +183,9 @@ granting a permission read which modules are on (a memoized function). A test he
 then granted the permission froze "on" for the rest of the test, and a later step that switched the module off was
 still answered as on. In setup helpers, switch flags last, after every call that might read them, and keep a test
 that switches the flag off after the setup. Checked against laravel-rust 0.3.0.
+To read a value the requests changed, read it in a fresh scope: `app.scope(Methods::current).await?` gets what is
+stored now, a second `Methods::current()` in the test body the first answer, which looks like a lost write. Check the
+requests' own answers before blaming the code. Checked against laravel-rust 0.4.0.
 
 Tests also run on the **memory** feature store: no `features` row is written, so `db::table("features")` finds nothing
 to change. To test what happens to a stored value a hand or another version changed (it must fail closed, see
@@ -390,6 +393,11 @@ pub fn count_queries() -> Arc<AtomicUsize> {
 jobs, the scheduler or MCP calls `trans()` returns the raw key — the mail sent from the console had
 `app.two_factor.mail.reset.subject` as subject, while all HTTP tests were green. For every action reachable from
 console/job/MCP write one test that goes exactly that way and asserts the translated text.
+
+The same holds for refusals: a check that the web handler and an MCP tool share through one action needs a refusal test
+per entry point, or a later shortcut in one of them goes unnoticed. To find the gaps, remove the check in the action
+and run the test files of every entry point with `cargo test --no-fail-fast`; each entry point that stays green gets a
+test that expects the refusal. Checked against laravel-rust 0.4.0.
 
 **`schedule:run` in a test, where the scheduler path itself is what is tested.** The official testing skill says
 never to invoke it, and for a scheduled task's logic that holds: call the action. Two cases need it anyway: proving
