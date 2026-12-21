@@ -116,8 +116,11 @@ answers 500, "undefined value (in app.html:2)", where `app.html` reads `page.pro
 **Rule:** when shared props can be left out, make the root view robust: `lang`/`dir` from the template functions
 `locale()`/`dir()` of laravel-rust-localization, `data-theme` only when `page.props.theme is defined`, `appearance` only
 after `page.props.auth and page.props.auth.user`. Test both ways: JSON without the frame, and an Inertia visit with it.
-`TestRequest::json()` also sends `Accept: application/json`; a test that stands in for a form and then checks the
-frame must send the Inertia headers the browser sends. (laravel-rust 0.4.0.)
+`TestRequest::json()` also sends `Accept: application/json`, overwrites an `accept` set before it and keeps it on
+`follow_redirects()`: a test that stands in for a form and then checks the frame calls `.json(..)` first, then sets
+`X-Inertia: true` and `Accept: text/html, application/xhtml+xml`, as the browser does. Skip the frame only when
+`request.wants_json()` and the request has no `X-Inertia` header: a client that sent both would otherwise get a page
+without its frame. (laravel-rust 0.4.0.)
 
 ### 2.3 Prefetch and server side effects don't mix
 

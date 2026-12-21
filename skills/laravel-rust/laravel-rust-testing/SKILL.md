@@ -665,6 +665,10 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   assert!(waited, "the request never waited for the row lock");
   ```
 
+  Wait for exactly what the test needs and assert that it came. A loop "until both requests wait" that ends after its
+  time limit without an assertion passes when only one ever waited: measured in about half the runs of a settings
+  race, 5 s lost each time and the comment claiming more than the run showed.
+
   Inside one transaction Postgres answers every read of `pg_stat_activity` from the snapshot taken at the first one,
   until the transaction ends: a holder that polls it itself never sees the waiter and runs into its own time limit,
   although a second `psql` shows the request waiting. A holder that has to poll reads
