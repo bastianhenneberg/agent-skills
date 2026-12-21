@@ -273,6 +273,9 @@ memory as a default. Don't keep secrets in `useForm` state: send them via `trans
 `x-inertia-redirect: …/profile#two-factor` (XHR loses fragments). That's a redirect, not a version conflict — read
 the response headers before calling a 409 an error. Manual Inertia requests need `X-Inertia-Version` from the page's
 `"version"`.
+A browser check that sends `PUT`/`PATCH`/`DELETE` with `fetch` but without `X-Inertia` gets a `302` back, and
+`fetch` follows it with the same method onto a `GET` route: `405`, though the change went through. Send the Inertia
+headers, or `redirect: 'manual'` and assert the `302` and its `Location`. (laravel-rust 0.4.0, Inertia v3.)
 
 ### 3.3 An unticked box and an empty checkbox list send nothing — say it in the form
 
