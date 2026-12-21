@@ -1237,6 +1237,11 @@ Inertia's history encryption (`encryptHistory`) keeps a per-tab key, `historyKey
 visitor, guests included: a notice that lists the device's storage names it too. A sign-out answering
 `Clear-Site-Data: "cache", "storage"` removes the worker and its caches; a session that only expires does not, so the
 former account's worker stays registered. (Inertia v3.)
+That header leaves every cookie in place: a UI preference (`sidebar_state`) and laravel-rust-authentication's device
+cookie (`authentication_device`, OWASP device cookie, `forever()`) survive sign-out by design; the remember cookie goes
+only because the package removes it. Browsers cap `forever` at 400 days (Chrome), so the notice says "up to 400 days".
+Measure the cookies signed in, signed in with "remember me", and after sign-out before writing the notice.
+(laravel-rust-authentication 0.17.5.)
 
 ## 10. Passkeys (WebAuthn, webauthn-rs 0.6)
 
