@@ -411,6 +411,11 @@ per entry point, or a later shortcut in one of them goes unnoticed. To find the 
 and run the test files of every entry point with `cargo test --no-fail-fast`; each entry point that stays green gets a
 test that expects the refusal. Checked against laravel-rust 0.4.0.
 
+A refusal over MCP is visible text, so its test asserts the sentence in the holder's language, not only `isError`.
+Field errors (422) usually go through the application's translation of input errors; refusals (403, a package's
+`Refused`) go around it, and a German holder gets an English sentence. Assert the translated text for both kinds.
+(mcp-access 0.11.3.)
+
 **`schedule:run` in a test, where the scheduler path itself is what is tested.** The official testing skill says
 never to invoke it, and for a scheduled task's logic that holds: call the action. Two cases need it anyway: proving
 that a scheduled command fits the debug stack (`laravel-rust-backend` §8), and a package that watches the scheduler
