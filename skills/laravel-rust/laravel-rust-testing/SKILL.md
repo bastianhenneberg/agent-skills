@@ -15,6 +15,10 @@ The most common failure in our reviews was not a bug in code but a test that sta
 - **Counter-proof every protection:** remove the guard (throttle, policy, filter, limit) for a moment and watch the
   test go red. Back up the file first (`cp`), restore by copy — never `git checkout <file>` on a tree with other
   uncommitted work.
+- **Prove "same behaviour" after a refactor with a before/after dump.** When log entries or rows must stay as they
+  were, a throwaway test dumps them (ordered by id) to a file; run it on the new code and again with only the changed
+  `src/` files taken from the base commit (in a copy, not the shared tree), and diff the two dumps with ids and
+  timestamps normalised. `assert_database_has` sees neither order nor extra entries. Checked against laravel-rust 0.4.0.
 - **Every negative check gets a positive control with the same tool.** "The secret is not in the log" needs a line
   that *is* in the same capture; "refused" needs the same request with a valid credential that passes. For an error,
   assert the particular reason (the message, the field, the status), not only "failed": a test that refuses for some
@@ -387,6 +391,11 @@ pub fn count_queries() -> Arc<AtomicUsize> {
   has to grow by several queries for a change that only adds a `dispatch()`. Measure with and without the dispatch
   before raising a budget, and say in the test's comment that the job runs inline there, so a later reader doesn't
   hunt for reads in the request. Checked against laravel-rust 0.3.0.
+- **A budget helper for changes checks that the change happened.** A helper that counts any 2xx/3xx without session
+  errors as success stays green when the request never ran as the user: without `acting_as` it is redirected to
+  `/login` and costs one query. Require the signal the app sends only on success (the success toast in the flash, a
+  status the endpoint answers only then), so a guest, sudo or two-factor redirect fails the helper itself. Checked
+  against laravel-rust 0.4.0.
 - Memory cache in tests hides the queries a database cache costs in production (rate limits: 1–2 per check). Say
   so in the evidence. See `laravel-rust-performance`.
 
