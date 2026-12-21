@@ -627,7 +627,10 @@ as the tenant, `DROP ROLE` fails, and under `set -e` a failing step ends an `EXI
 So: find the databases by owner (`pg_has_role(<role>, datdba, 'MEMBER')`), not by `CONNECT`: a tenant can't change
 its database's owner or make one; connect with startup options, which go before database settings
 (`PGOPTIONS='-c role=none -c default_transaction_read_only=off -c statement_timeout=0 -c lock_timeout=0 -c
-transaction_timeout=0'`); first `NOLOGIN`, then end the role's sessions a killed run left (`pg_terminate_backend`);
+transaction_timeout=0 -c local_preload_libraries='`; `transaction_timeout` only from PostgreSQL 17, an older server
+refuses the connection over it); `local_preload_libraries` because a tenant may `ALTER DATABASE|ROLE … SET` it to a
+library that doesn't exist, and every connection then ends with FATAL; first `NOLOGIN`, then end the role's sessions
+a killed run left (`pg_terminate_backend`);
 and write the trap's step as `clean_up || echo … >&2`. Before reading or loading a tenant's database, set it back as
 it was made (`ALTER DATABASE … RESET ALL`, `WITH CONNECTION LIMIT -1 IS_TEMPLATE false`, `GRANT CONNECT` to the
 owner): a dump without `--create` carries none of that, and otherwise one tenant stops the restore of every tenant
@@ -1230,6 +1233,10 @@ or not. Register a worker only for the visitors it serves (`page.props.auth.user
 notifications or offline data), and unregister it on sign-out. Check claims about the device's storage in the running
 browser (`navigator.serviceWorker.getRegistrations()`, `caches.keys()`, local and session storage, `set-cookie`
 headers), not from the feature's code. (laravel-rust 0.4.0.)
+Inertia's history encryption (`encryptHistory`) keeps a per-tab key, `historyKey`, in session storage for every
+visitor, guests included: a notice that lists the device's storage names it too. A sign-out answering
+`Clear-Site-Data: "cache", "storage"` removes the worker and its caches; a session that only expires does not, so the
+former account's worker stays registered. (Inertia v3.)
 
 ## 10. Passkeys (WebAuthn, webauthn-rs 0.6)
 
