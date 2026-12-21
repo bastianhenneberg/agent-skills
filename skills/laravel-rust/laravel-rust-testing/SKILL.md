@@ -197,6 +197,10 @@ to change. To test what happens to a stored value a hand or another version chan
 table migrated), let a first request store the default, change the row with `db::table("features")`, and read the
 effect over HTTP.
 
+**An event fake turns the listeners off.** `laravel::event::fake().only::<E>()` holds `E` back, so the
+`#[listener]`s on it don't run, and a test that a listener writes (an audit entry) sees nothing. Assert the listener's
+work with the real dispatch, and which events came in a step or test of its own with the fake. (laravel-rust 0.4.0.)
+
 ### 2.3 Rate limits refill while the test runs
 
 GCRA buckets refill with elapsed time. Before "n allowed, n+1 refused" call `app.freeze_time()`; prove the refill
@@ -281,6 +285,11 @@ with its own test at 00:05 UTC: rows at 00:02 and at 23:55 the day before, `from
 `to=yesterday` only the second. Counter-proof: the unpinned test set to 00:05 fails with the original error. When
 searching for the pattern, look for `today`/`yesterday` or `from=`/`to=` in the same test as `now().minus(...)`.
 
+**Freeze the clock before the first `travel`.** `app.travel(29.seconds())` moves on from the current time, which
+keeps running until the first travel; code that stores whole seconds then sees 30 when the run crosses a second
+boundary first, now and then under load. Call `app.freeze_time()` right after the app is built. Counter-proof: a
+1.1 s sleep before the first `travel` turns the test red without the freeze. (laravel-rust 0.4.0.)
+
 ### 2.7 A test must not measure the machine it runs on
 
 Symptom: a package's CI goes red on one machine and stays green on the others, or on the same machine later the same
@@ -337,6 +346,15 @@ pub fn count_queries() -> Arc<AtomicUsize> {
 }
 ```
 - `db::listen` is global: keep budget tests in their **own test file** (own binary) so other tests don't count.
+  An upper bound (`assert!(counted <= 6)`) in a shared binary is no budget: it must stay loose for the other tests'
+  queries, and a new query per row stays under it. Count page and JSON exactly, in a binary of their own.
+- **Leave out what runs by lottery.** The database session driver sweeps old sessions (`delete from "sessions" where
+  "last_activity" < $1`) and the cache sweeps its locks now and then within a request; a counter that sees them makes
+  the budget fail one run in five. Filter those statements in the counter (or switch the lottery off for the budget
+  app), and prove it with 60 runs in a row. (laravel-rust 0.4.0.)
+- **Plant the counter-proof's query where the route really goes, as a real query.** A second call of a value memoized
+  per request (`Methods::current()`) costs nothing, and the proof stays green for the wrong reason; plant
+  `db::table(..).count()` in the function the route calls.
 - `QueryInfo` also reports BEGIN/COMMIT/ROLLBACK/SAVEPOINT — filter them when counting work inside transactions.
   Since 0.3 a `#[laravel::test]` runs in a transaction of its own, so the app's `db::transaction` shows up as
   `savepoint laravel_savepoint_N` … `release savepoint laravel_savepoint_N`, never as `begin` … `commit`.
@@ -661,6 +679,19 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   the test's transaction locks row B, the request locks A and waits for B, and once `pg_stat_activity` shows the wait
   the test locks A; Postgres cancels the request (`40P01`, contention), which retries. Skip the test on other drivers
   (`db::default_connection()?.driver() != db::Driver::Postgres`). Checked against laravel-rust 0.3.0.
+- **A wait helper that fails must still let the others go.** When a holder waits in its transaction for "n
+  statements wait" and the next request starts only on a signal the holder sets afterwards, a failed wait ends the
+  holder with an error, the signal never comes, and `join!` hangs instead of failing. Set those signals after the
+  holder, whether it returned `Ok` or `Err`.
+- **`db::listen` reports a statement when it ends,** so one that waits for a lock is invisible there. Evidence of
+  waiting is `pg_locks`/`pg_stat_activity` or the processlist, or with a try-lock poll the number of attempts (≥ 2:
+  the first may come before the lock).
+- **Where an action branches on the fields sent** (roles only, permissions only, both through one call), the
+  lock-order test covers every branch that grants something, the one with both fields included.
+- **Two calls that must hold each other up:** a fixed pause between their updates doesn't make them meet (20 to 25
+  of 30 expected runs, test still green). Let each note its first row as held and wait, bounded, until the other holds
+  one, then assert the run count (exactly one retry per pair); on SQLite, which locks the database at the first write,
+  skip the wait and expect no retry. Counter-proof: without the wait the count falls short on every row-locking driver.
 - **Wait for evidence that the other side waits, never for a fixed time.** Symptom: a race test holds a row lock in
   a second connection, starts the request, sleeps a fixed time (500 ms), then commits. Under load the request reaches
   the lock only after the commit: the test stays green without proving the lock (toothless), or a sleep "until the
@@ -1054,6 +1085,12 @@ An MCP endpoint counts as working when a real client connects, not when curl get
   page end and call `document.elementFromPoint` on the center of every action there (it must return that action),
   and walk a 4 px grid over the wrapper's rect outside its button (nothing may land inside the wrapper). The fix is
   `pointer-events-none` on the wrapper and `pointer-events-auto` only on the button and the open menu.
+
+- **1170×2532 is not a phone yet.** In agent-browser, `set viewport <w> <h> <scale>` after `set device …` replaces
+  the device's metrics with desktop ones (`mobile: false`, no touch). For 390×844 at DPR 3 set it over CDP
+  (`Emulation.setDeviceMetricsOverride` with `mobile: true`, `Emulation.setTouchEmulationEnabled`, a mobile user
+  agent) and take the screenshots over the same connection; check `innerWidth`, `devicePixelRatio` and
+  `navigator.maxTouchPoints` in the page before trusting the pictures.
 
 ### 9.3 Passkeys with Chrome's virtual authenticator (CDP)
 

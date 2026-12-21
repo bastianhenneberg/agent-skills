@@ -635,6 +635,12 @@ and write the trap's step as `clean_up || echo … >&2`. Before reading or loadi
 it was made (`ALTER DATABASE … RESET ALL`, `WITH CONNECTION LIMIT -1 IS_TEMPLATE false`, `GRANT CONNECT` to the
 owner): a dump without `--create` carries none of that, and otherwise one tenant stops the restore of every tenant
 after it. (PostgreSQL 18.7.)
+A tenant's role may also change its own password (every role may), and the dump that signs in with the stored one
+fails every time; and a session it keeps open can undo the reset before the dump. Before a deletion's dump set the
+stored password again (`ALTER ROLE … PASSWORD`, the provisioner has ADMIN on it) and end the role's sessions
+(`pg_terminate_backend`); give the membership the provisioner took back when the deletion fails. One that knows the
+password can still reconnect in between: the deletion then fails safely (tenant stays suspended, no drop without a
+dump) and says so. (laravel-rust-multi-tenant 0.4.4, PostgreSQL 16 to 18.)
 **Dumping stays fine:** `pg_dump` as `postgres` runs none of the app's code (search path `''`, `COPY` without
 triggers, views not executed, `restrict_nonsystem_relation_kind` since 17.0/16.4); probed with a view, `DEFAULT`,
 generated column, statement trigger, forced RLS policy, expression index and materialized view (PostgreSQL 17.12,
@@ -784,6 +790,11 @@ foreign id for the same answer. Checked against laravel-rust 0.3.0.
 - Request lines log at `info` only with `APP_ENV=local`, at `debug` otherwise — but the reverse proxy's access log
   still records every path. Tokens in the path (`/reset-password/{token}`) land there; shorten that log for such
   routes.
+  Filtering `request>uri` is not enough: Caddy logs the request headers too, and the browser sends the page it comes
+  from as `Referer` on every same-origin request (`?search=…`, a signed link's `?signature=…`); a refused form's
+  redirect back carries it in `Location`, an Inertia redirect in `X-Inertia-Location`. Add
+  `request>headers>Referer delete` to every log block (site and global default) and filter
+  `resp_headers>Location`/`X-Inertia-Location` like the URI; prove it with a request whose Referer carries a term.
 - **A secret in an outgoing URL's path needs `.redact_url()`.** The HTTP client strips only user info and the query
   from what it records; the path stays in the `http_client` span (`url`, `url.full`, at `info`, so an OpenTelemetry
   exporter gets it) and in the `debug` line under `laravel::http::client`. Dead man's switch pings

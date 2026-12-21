@@ -126,6 +126,14 @@ laravel-rust-wayfinder, laravel-rust-api-tokens and the packages after them (lar
   `visit` calls in varying order: compare those lines sorted. Unchanged `tests/ui/*.stderr` with green trybuild show
   the error texts stayed. For a generator, also run it on a real app with old and new (`[patch.crates-io]`,
   `cargo update -p`): its `--check` must stay green (checked with laravel-rust 0.3.0).
+- **Test the crate as it is published.** `cargo package` builds the crate but runs no tests: a doctest that reads a
+  file with `include_str!` passes in the repository and fails in the `.crate` when `include` leaves the file out
+  (support 0.1.4). Before a release unpack the `.crate` into an empty folder and run `cargo test --locked` there, and
+  diff `cargo package --list` against the previous release.
+- **A lock update can change checked-in generated files.** After `cargo update` a patch of laravel-rust-wayfinder may
+  write different TypeScript (0.4.2 encodes the leading slash of a first wildcard), and the package's "types are
+  current" test fails though no route changed. Run its bless test and the page checks, and commit the regenerated
+  file with `Cargo.lock`.
 - **A `#[deprecated]` alias is tested on its own:** compare each old name with its new one separately
   (`format!("{:?}", new().old())` vs `new().new_name()`). A test of a chain of old names hides an alias turned into a
   no-op when a later call in the chain does the same work.

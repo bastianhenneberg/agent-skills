@@ -315,6 +315,15 @@ decide, at once, before anything else in the transaction:
 Answer and event carry what was stored, not what the request asked for. Prove it with two contacts sharing the key and
 both changes at once, on all four databases: a test that runs the two on one connection stays green without the fix.
 
+### 3.3a Deleting many of one owner's models at once
+
+A function that deletes all models of one owner (every client of a holder) reads them once, under the same lock order
+as the single delete (the owned rows first, as the other writers take them), and deletes by key in one transaction;
+it dispatches the package's own event for each, as the single `remove` does. A query `delete` skips the framework's
+`Deleted<Model>` (laravel-rust 0.4.0 docs, models.md), so say in the docs which event listeners get, and keep the
+one-by-one function. Budget test: one and many owned rows cost the same; a positive control looping over the single
+delete shows the counter sees the difference. (laravel-rust-oauth 0.9.0 `Client::remove_acting_for_holder`.)
+
 ### 3.4 Unique check + unique index
 
 Validate uniqueness in the action **and** keep the unique index. Under concurrency the index wins and the loser gets a
