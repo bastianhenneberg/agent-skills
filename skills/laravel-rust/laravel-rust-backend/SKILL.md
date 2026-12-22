@@ -209,6 +209,16 @@ itself. A memoized value (`feature::value`, a permission memo) is never "before"
 `db::listen` and require the lock before the first read of that row; and change the row between the handler's first
 read and the action, then assert the decision and the audit entry followed the new state.
 
+**A holder without a foreign key is locked first by every write path** (starter, laravel-rust-oauth 0.9,
+laravel-rust-api-tokens 0.7). Tokens and OAuth clients name their holder polymorphically, so nothing stops a client
+made while its service account is deleted from surviving, and removing a client (client → grant → token) while the
+holder is deleted (token → grant → client) deadlocks. Rule: every transaction that saves, deletes or changes the
+holder, its tokens or its clients starts with `lock_for_update` on the holder's row and reads it anew (404 when gone),
+in the browser, over MCP and on the console; the actions take an already held holder. The permission check runs once,
+on the row read under the lock: permissions are memoized per request, so an earlier check in the same request fixes
+the later one; before the lock only `view`. A package path that cannot take the holder first (a revocation that runs
+token → grant, issuing by `client_credentials`) must not take it afterwards either, or it builds the cycle.
+
 **Get-or-create inside a transaction you don't own: lock one row that is always there** (checked on 0.3.0, Postgres
 17, MySQL 8.4, MariaDB 11.8, SQLite). Symptom: opening "the" conversation of a pair or "the" channel of a project
 fails as a `500` when two do it at once, but only on MySQL/MariaDB, and only when called from an outer transaction such

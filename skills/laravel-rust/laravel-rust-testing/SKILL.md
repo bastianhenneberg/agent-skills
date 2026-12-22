@@ -470,6 +470,10 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   `src/testing.rs` (`.with_envs([("DB_CONNECTION", "sqlite"), ("DATABASE_URL", "sqlite::memory:")])`) or commit a
   `.env.testing` — and run the gates once in a fresh `git clone` with `--locked`. Ignored files (`.env`,
   `public/build`, `node_modules`) fake green gates.
+- **"timed out waiting for a database connection" at the first test of a binary, now and then, under load:** every
+  fresh slot runs `CREATE DATABASE … TEMPLATE`, which rewrites the template on disk, and on a busy disk a new connection
+  waits longer than the 5 s acquire timeout. Reproduced with an I/O-throttled Postgres (4 of 10 runs), gone with the
+  test Postgres on `--tmpfs /var/lib/postgresql` in CI and the local CI script (0 of 60). Don't raise the timeout.
 - A package's tests bring their own driver under `[dev-dependencies]`; check which database they really use before
   writing "packages test on SQLite".
 - **SQLite slots and "database is locked" without waiting.** On SQLite, `refresh_database()` hands a test's slot to
@@ -843,6 +847,16 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   `MYCRATE_CONCURRENCY=$url DATABASE_URL=$url cargo test --test <suite> -- --ignored --test-threads=1` after that
   driver's normal tests, in the CI workflow and in the script that mirrors it. Keep timing-dependent probes (a forced
   deadlock) out; tests that assert invariants belong in.
+- **A real lock race needs a database of its own.** A `#[laravel::test]` has one pinned connection, so two
+  requests "at once" take turns and can never hold a lock against each other: a deadlock or a lost write never shows.
+  Give the race test its own migrated database (the starter's `app::testing::on_own_database(name)`, dropped at the
+  end), where each request gets its own connection. Force the order with a lock the test holds itself in a
+  transaction (`FOR UPDATE` on a child row, or `LOCK TABLE … IN SHARE ROW EXCLUSIVE MODE` on the log table) and
+  release it only when `pg_stat_activity` (after `pg_stat_clear_snapshot()`) shows the other side waiting; no `sleep`,
+  a bounded wait (5 s) that fails instead of turning green. The counter-proof must turn red at the assertion, not at the
+  time limit: release also when the second side finished without waiting. Before writing "no cycle", write down the
+  lock order of every pair of write paths and run the critical pairs this way (starter `tests/service_account_races.rs`,
+  Postgres 17: client removal against the holder's deletion was a real `deadlock detected`).
 - **A crowd of HTTP requests in a test queues on that one connection, and the end of the queue runs into the
   handler timeout.** Every request of the crowd waits for the queries of the ones before it, and the route's default
   `Timeout` of 30 s counts that wait. Symptom: a crowd test (200 failed tokens at once, 6 queries each) green locally
