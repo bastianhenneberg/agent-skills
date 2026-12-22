@@ -792,9 +792,23 @@ foreign id for the same answer. Checked against laravel-rust 0.3.0.
   routes.
   Filtering `request>uri` is not enough: Caddy logs the request headers too, and the browser sends the page it comes
   from as `Referer` on every same-origin request (`?search=…`, a signed link's `?signature=…`); a refused form's
-  redirect back carries it in `Location`, an Inertia redirect in `X-Inertia-Location`. Add
-  `request>headers>Referer delete` to every log block (site and global default) and filter
-  `resp_headers>Location`/`X-Inertia-Location` like the URI; prove it with a request whose Referer carries a term.
+  redirect back carries it in `Location`. Add `request>headers>Referer delete` to every log block (site and global
+  default); prove it with a request whose Referer carries a term.
+  **Inertia repeats full URLs in its own response headers.** After every deploy, a visit with the old asset version
+  gets `409` with `X-Inertia-Location: <full URL with query>` (inertia-laravel-rust 0.1.2 `protocol.rs:26`), so each
+  search page lands in the log once with its term; a redirect to a URL with a fragment becomes `409` with
+  `X-Inertia-Redirect` (`protocol.rs:68`); packages set `X-Inertia-Location` too (social sign-in, authentication's
+  full page loads). Filter `request>uri`, `resp_headers>Location`, `resp_headers>X-Inertia-Location` and
+  `resp_headers>X-Inertia-Redirect` with **one** regexp in a snippet each field imports (`(myapp-redacted)` with
+  `{args[0]} regexp …`, named per app: every app's file lands in one Caddyfile). Count `#` and `%23` among the
+  separators (`[?&;#]|%3f|%26|%3b|%23`): a link's secret lives in the fragment (`/reset-password#token=…`), which
+  a request URI never has but a redirect header does. The authentication package keeps reset, invitation and magic
+  link tokens in the fragment; the framework's own `Passwords::send_reset_link` fills a route parameter `{token}`
+  instead, which only a path branch for that route catches. Prove it: an Inertia `GET` with an old
+  `X-Inertia-Version` on a search page answers `409` and leaves only `REDACTED` in the log; counter-proof without
+  the header line turns red. Before calling a page's search "a JSON call", read its component:
+  `router.get(url, { q })` is an Inertia visit, only a raw fetch without `X-Inertia` is not. Caddy blanks `Cookie`,
+  `Set-Cookie` and `Authorization` itself, not `X-XSRF-TOKEN`.
 - **A secret in an outgoing URL's path needs `.redact_url()`.** The HTTP client strips only user info and the query
   from what it records; the path stays in the `http_client` span (`url`, `url.full`, at `info`, so an OpenTelemetry
   exporter gets it) and in the `debug` line under `laravel::http::client`. Dead man's switch pings
