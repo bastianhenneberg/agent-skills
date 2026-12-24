@@ -144,7 +144,9 @@ The most common failure in our reviews was not a bug in code but a test that sta
 - **Effort isn't visible in the response:** a removed `.limit()`, eager load or cache returns the same JSON. Assert on
   the queries (§3), not on the answer.
 - **Source-scanning guard tests** need their own counter-proof for every pattern (`auth.attempt(`, `Auth::login(` …);
-  one missing spelling lets the guard pass forever.
+  one missing spelling lets the guard pass forever. It also asserts how many places it found at least: when the source
+  changed its form (texts moved into constants), the pattern matched nothing, the loop ran empty and the test stayed
+  green for all of them.
 - **Headers set more than once:** `assert_header` / `assert_header_contains` read only the **first** value. A response
   with several `Vary` lines (`X-Inertia`, then `Accept-Language`, then `Cookie`) fails `assert_header_contains("vary",
   "Accept-Language")` although the header is there. Collect all values:
@@ -321,6 +323,9 @@ every disk were full; the feature test stays green and the old one goes red at i
   the other and assert the total, not how many of the parallel ones got through.
 - *Unexpected answers.* Match the statuses you expect and fail on any other by name. A `500` counted as "let through"
   made a database out of connections look like a broken throttle.
+- *Spans below a few seconds.* `app.travel(..)` moves the clock but leaves it running, so a test that travels 200 ms and
+  expects "shorter than a second" also counts the time it spends itself. Call `app.freeze_time()` first, in the test or
+  its helper; `travel` then moves a stopped clock.
 - *Query counts.* Freeze the clock around the measurement: a token notes its last use again after a minute, so a slow
   run costs one query more.
 
@@ -339,6 +344,10 @@ laravel-rust 0.3.0). Rule: when it matters whether a cookie is plain or encrypte
 read the raw header: `response.headers().get_all("set-cookie")`, and assert `locale=de;` plus `HttpOnly`,
 `SameSite`, `Path`, `Max-Age`. Add a round trip (`with_cookies_from(&response)` on the next request) that only passes
 when the reader actually finds the value.
+
+A test of a removal sends the cookie first: the localization package's `forget_locale()` removes its cookie only when
+the request brought one, so without it there is no `Set-Cookie` and nothing is tested. Save the choice, then pass that
+answer on with `with_cookies_from` (laravel-rust-localization 0.8 and 0.9).
 
 Know where the defaults come from before you count a surviving mutation as a gap or as harmless: in laravel-rust
 0.3.0 the `Path`, `Domain`, `Secure` and `SameSite` a cookie doesn't set come from the session config (`SESSION_PATH`,
@@ -466,6 +475,13 @@ Field errors (422) usually go through the application's translation of input err
 `Refused`) go around it, and a German holder gets an English sentence. Assert the translated text for both kinds.
 (mcp-access 0.11.3.)
 
+**A package's translations need a test app without the package's `lang/`.** `for_testing(env!("CARGO_MANIFEST_DIR"))`
+reads the `lang/` folder of its base path as the **application's** texts, and in a package that is the package's own.
+The test then stays green when the provider's `app.translations(..)` is gone, and every app shows English. Give that
+test app another base, such as `concat!(env!("CARGO_MANIFEST_DIR"), "/tests")`. Counter-proof: comment the line in the
+provider out. And `lang::get!` panics outside the application, so a function that makes a package's error is tested in a
+`#[laravel::test]`, not in a plain unit test (laravel-rust 0.5).
+
 **`schedule:run` in a test, where the scheduler path itself is what is tested.** The official testing skill says
 never to invoke it, and for a scheduled task's logic that holds: call the action. Two cases need it anyway: proving
 that a scheduled command fits the debug stack (`laravel-rust-backend` §8), and a package that watches the scheduler
@@ -526,7 +542,10 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   locked), green on the rerun. Read such a single red at boot as this, rerun once, and count it; don't take it for a
   failure of the test. Under load it is not rare: at a load of 9-13, 4 of 7 runs of the same code went red, each with
   one to four tests in a row that the change didn't touch. Compare with the last release under the same load before
-  blaming the change.
+  blaming the change. Still so in laravel-rust 0.5.0, with one thread too. Only tests that fail while booting, with this
+  statement, count as this; run the same commit again and report the red run as well.
+- **A throwaway Postgres takes 100 connections**, and a large test file uses them up: tests then panic while booting.
+  Run it with `-- --test-threads=4`, or start the server with `-c max_connections=300`.
 - **The first database test binary after a rebuild is the one that times out under load.** Every change to the
   application's code changes the slots' fingerprint, so the first test binary that uses the database (alphabetically,
   under `cargo test`) rebuilds every slot it borrows, all its tests at once: `CREATE DATABASE`, drop everything, all
@@ -978,6 +997,9 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   is green there in both orders. Swap the order on every database the test names.
 - **One connection makes two requests take turns** (`DB_MAX_CONNECTIONS=1`, a database of its own). That hits a window
   between a commit and the next query every time, on every database.
+- **Stage a race between a list and a lock without sleeping.** A job reads a list, then locks each row. Register a
+  listener on the event the first item dispatches and delete the other items there: the job then meets a row that is
+  gone, in one task, every time and on every database.
 - **A write that must happen once is tested with a lost answer.** Since laravel-rust 0.5 a statement outside a
   transaction runs again after the connection drops (`laravel-rust-backend` §3.3). Put a small TCP proxy between the app
   and PostgreSQL that lets the statement through and cuts the connection before its answer, then count the rows. Aim it
@@ -1124,6 +1146,14 @@ Tests are not enough; look at the running app. What makes an E2E check count:
 - **An error page passes every negative check** (no overflow, no bare keys). Check first that the right page is there
   (its heading), and read addresses from the navigation instead of guessing them. A red step is first the script's fault
   (a button named otherwise, a toast over "Save"): look at the picture before reporting a bug.
+- **A check that finds nothing must fail.** "No recording failed" passed though one had: the script read the rows after
+  a later step had deleted them. Assert first that the rows are there, and read them before the step that removes them.
+- **A window in time is hit by a state, not by a wait.** Run the worker with `queue:work --sleep 0` and trigger the next
+  step when the database shows the state you need. A fixed wait hits it now and then.
+- **Headless Chrome refuses the wake lock** (`NotAllowedError`), whatever the app does. Check what the app decides, the
+  header and `document.featurePolicy.allowsFeature('screen-wake-lock')`, and the lock itself on a real device.
+- **WebKit without its libraries on the host:** run it in `mcr.microsoft.com/playwright:<version>-noble` with
+  `--network host`, the image's version equal to the installed Playwright's.
 - A deletion answer ("ok") is no proof; check the effect (count before/after, 404 per id).
 - **Hidden records:** prove "not visible" on every list, filter, count and page text *and* in the page's props
   (`data-page`), for a seeded record that has a name and an action in the log — an empty table proves nothing.

@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-inertia
-description: Inertia v3 + React + Tailwind 4 + shadcn traps in Laravel for Rust apps that the starter's inertia-frontend skill doesn't cover — toasts via flash, success vs navigate, props shadowing shared props, shared props skipped for JSON and a root view that copes, prefetch and server side effects, props in browser history and encrypted history over plain HTTP, a proxy's 502 shown as a dialog, an offline copy kept by a service worker, useForm defaults and unsent checkboxes, 409 redirects, records deleted while open, date fields, focus and focus rings, lazily loaded parts that fail, shadcn and Tailwind setup, vite-plus, and page-prop TypeScript generated with ts-rs. Use when building or reviewing pages, forms, toasts, shared props, layouts, lazy parts and error boundaries, service workers, typed page props, or the frontend build.
+description: Inertia v3 + React + Tailwind 4 + shadcn traps in Laravel for Rust apps that the starter's inertia-frontend skill doesn't cover — toasts via flash, success vs navigate, props shadowing shared props, shared props skipped for JSON and a root view that copes, prefetch and server side effects, props in browser history and encrypted history over plain HTTP, a proxy's 502 shown as a dialog, messages missed before the first channel subscription, an offline copy kept by a service worker, useForm defaults and unsent checkboxes, 409 redirects, records deleted while open, date fields, focus and focus rings, lazily loaded parts that fail, shadcn and Tailwind setup, vite-plus, and page-prop TypeScript generated with ts-rs. Use when building or reviewing pages, forms, toasts, shared props, layouts, lazy parts and error boundaries, service workers, typed page props, or the frontend build.
 ---
 
 # Laravel Rust: Inertia frontend traps
@@ -80,6 +80,20 @@ errors.respond(|response, _error, request| {
 `Toast::…with(redirect)` flashes without needing Inertia's middleware (the error path runs outside it, §1.1). Test:
 delete the row, then GET edit / PUT / DELETE with `X-Inertia: true` → redirect to the list + toast; the same GET
 without the header → 404. Counter-proof without the handler goes red.
+
+### 1.4 A page that ends while people are on it: redirect them, and leave once
+
+**Symptom:** a meeting ends, its room page goes to the meeting's page, and Inertia's error page appears instead.
+**Cause:** the layout's partial reload (`router.reload({ only: [..] })`) asks the **current** address at the same
+moment, and the room of an ended meeting answers `404`.
+**Rule:**
+- For its readers the page that is over redirects to the page that explains it. Inertia follows a `302` inside its
+  request, a partial reload included. Whoever may not see it still gets `404`.
+- The page leaves once: guard the visit with a ref and reload nothing after it. A second `router.visit` cancels the
+  first, and the end brings several events (the end itself, the lost connection to the media server).
+
+**Test:** request the old address with `x-inertia`, `x-inertia-partial-component`, `x-inertia-partial-data` and
+`follow_redirects()` as a reader, and as a stranger (`404`). (laravel-rust 0.4.0.)
 
 ## 2. Shared props and client state
 
@@ -263,6 +277,17 @@ with the app's server really stopped:
   browser. The browser's offline switch doesn't reach the worker's own fetches: stop the app's server (behind a proxy:
   §2.11). Simulate a deploy with a new build (change CSS, `npm run build`; the Inertia version comes from the
   manifest), once on the kept page and once elsewhere.
+
+### 2.13 Catch up after the first subscription, not only after a reconnect
+
+**Symptom:** a message sent while someone opens the page is stored, but missing from the open page until a reload.
+**Cause:** the server rendered the page before the message was saved, and the browser subscribed to the channel after it
+was broadcast. A channel keeps nothing for later listeners.
+**Rule:** once subscribed, ask for what is newer than the newest item shown, the first time as well as after a
+reconnect, and drop what is there already by its id.
+**Test:** delay the subscription, send in between, and expect the message. Seen in a browser with laravel-rust 0.5: the
+message was missing from the props the server rendered, never arrived on the open page, and was there after a reload. To
+reproduce it, send and open the page at the same moment, several times (1 of 7 tries).
 
 ## 3. Forms
 
@@ -462,6 +487,12 @@ once, with **no new request** for the chunk. Vitest stays green, because its moc
 - agent-browser and other browsers with a warm cache serve the chunk from memory (`transferSize` 0) and route
   blocks never apply: test with a fresh profile.
 
+### 6.6 `<audio controls>` is no grid item
+
+Firefox gives the grid row of an `<audio controls>` 150 px, and `self-start` shrinks only the player. Put it into a
+block element of its own (`<div><audio controls …/></div>`). In the browser check measure the height of the **row** (40
+px instead of 150), not of the player, and do it in Firefox.
+
 ## 7. Page-prop types generated from Rust (ts-rs)
 
 Checked with **ts-rs 12.0.1** (feature `serde-compat`), laravel-rust 0.3.0 and laravel-rust-wayfinder 0.3.5. Applies to any generator built on ts-rs,
@@ -557,6 +588,8 @@ before and after with `jq -S 'del(.version)'`.
 - [ ] Every changing action flashes a translated toast; asserted on the followed page; shown from the `flash` event, so deferred props don't repeat it.
 - [ ] No `inertia::flash` before Inertia's middleware; raw flash key only as a documented deviation with one helper.
 - [ ] A record deleted meanwhile leads Inertia requests back to its list with a toast; plain GET stays 404.
+- [ ] A page that can end while open redirects its readers (partial reload too), and leaves only once.
+- [ ] A page fed by a channel catches up after the first subscription too.
 - [ ] DOM state from props updates on `navigate` **and** `success`.
 - [ ] No page prop shadows a shared prop the root view reads.
 - [ ] Shared props skipped for `wants_json()`; the root view reads no shared prop unguarded; both ways tested.

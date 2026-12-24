@@ -680,6 +680,10 @@ the browser keeps the cookie, because it deletes only on matching name **and** p
 with (read them in that package's source), and test under a session path other than `/`, where the two differ: the
 removing `Set-Cookie` carries `Path=/` and `Max-Age=0` (laravel-rust 0.3.0, laravel-rust-localization 0.5.3).
 
+**A middleware that writes a cookie on every request overwrites the handler's.** Saving the language or signing out sets
+or removes the cookie in the handler, and the middleware, which runs after it, puts the old value back. Let it write on
+`GET` and `HEAD` only, or leave the cookie to the handler alone. Test the raw `Set-Cookie` of the `PATCH`.
+
 **Don't write the browser's language into `locale` at registration.** It then counts as the person's own choice: the
 pages stop following the browser, and nobody can tell it from a real choice. But mail sent outside a request (a job,
 the console, a reminder) has no browser to ask. Laravel's idea for that is `preferredLocale()` on the recipient; here
@@ -820,6 +824,16 @@ transaction. The job compares what is wanted with what the service lists as runn
 9. **Wanted means wanted by the current owner.** Compare each open row with the run it was asked for, not only with the
    permission: otherwise a quick stop and start keeps the old run's work alive under a new one.
 10. An unreadable answer or a 404 to the list is an error. Taken for an empty list, it closes what still runs.
+11. **A webhook can overtake your own write.** The app calls the service and stores the outcome afterwards; the webhook
+    arrives in between and meets the old state, now and then and only against the real service. Test both orders for
+    every call a webhook answers, before and after the app's own write, and let both decide by what is wanted, not by
+    the stored state.
+12. **Time a call from when you asked, not from when it returned.** "Stopped within a second" held in every test and
+    failed against a busy service, whose own delay counted. Store the moment before the call and measure to it. **Take
+    it back when the request came to nothing:** kept from a failed stop, it made a recording of thirty minutes count as
+    "stopped within a second". Clear it when the work is wanted again, and set it anew when the service still runs after
+    its time to answer. Test that the request succeeds slowly, that it fails and the work goes on, that it is withdrawn,
+    and a second request soon after the first, or clearing the moment is never exercised.
 
 Test the race with a fake whose start takes the permission back before it answers, and remove step 3 once to see that
 test fail. Give the fake a switch per call (the notice fails, the answer gets lost after the work began, the list is

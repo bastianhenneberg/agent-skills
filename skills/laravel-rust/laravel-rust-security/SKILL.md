@@ -148,7 +148,10 @@ app.translations(laravel::embed!("lang-server/mcp"));
 
 **Test:** request a guest's page in each language; no key of `lang-server/` is among its texts, the server still
 translates each of them, and one text the page needs is there (or an empty page passes). Counter-proof: put one key back
-into `lang/`. In the starter the sign-in page shrank from 14.1 to 7.5 kB gzip (laravel-rust 0.5, localization 0.9).
+into `lang/`. That finds only what somebody has moved already: 89 texts of the console and an import still went to every
+guest while the test was green. So name the groups no browser needs as well (`app.console.`, `audit.`, `mail.`, `mcp.`,
+an import) and assert that no key begins with one of them. In the starter the sign-in page shrank from 14.1 to 7.5 kB
+gzip (laravel-rust 0.5, localization 0.9).
 
 ### 2.3 Compare secrets in constant time
 
