@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-testing
-description: What the framework's testing skill leaves out for Laravel for Rust apps — stale acting_as users, memoized feature flags, frozen time for rate limits and calendar days, the test database and ignored .env, query budgets with db::listen, paths outside HTTP (console, jobs, MCP), counter-proofs (mutations) and positive controls so a green test can fail, a retried transaction aborted once, parallel tests for throttles and count limits, tracing subscribers, Vitest + React Testing Library setup, and proof standards for E2E checks (including a real MCP client and real touch on phones). Use when writing or reviewing tests in tests/ or resources/js/tests/, setting up frontend tests, or deciding whether a check actually proves something.
+description: What the framework's testing skill leaves out for Laravel for Rust apps — stale acting_as users, memoized feature flags, frozen time for rate limits and calendar days, the test database and ignored .env, query budgets with db::listen, paths outside HTTP (console, jobs, MCP), counter-proofs (mutations) and positive controls so a green test can fail, a retried transaction aborted once, a write whose answer is lost, tests that fail only under load, parallel tests for throttles and count limits, tracing subscribers, Vitest + React Testing Library setup, and proof standards for E2E checks (including a real MCP client and real touch on phones). Use when writing or reviewing tests in tests/ or resources/js/tests/, setting up frontend tests, or deciding whether a check actually proves something.
 ---
 
 # Laravel Rust: testing beyond the starter skill
@@ -77,6 +77,14 @@ The most common failure in our reviews was not a bug in code but a test that sta
   helper) must turn a test red.
 - **A green mutation is a finding**, usually in the test: does the assertion hit exactly the spot? Does the value
   appear more than once in the output? Does the setup reach the mutated branch at all, or does an early return win?
+- **A case in a test doesn't prove that its branch ran.** A case "changes to a new address" went through "change at
+  once" instead of "wait for the confirmation"; both ended in the expected `500`. Make one counter-proof per place that
+  writes (take away exactly this transaction), not one per test. When it stays green, look at the way first, with an
+  `eprintln!` at each fork and `--nocapture`, and change the test after that.
+- **Assert the stored state before the answer.** A test of "it still counts when a listener fails" that checks the
+  status first stops at the `500` and never shows whether the count was lost.
+- **Moving texts between files: compare the whole map.** Load every key of every language from the old and the new state
+  with a script and compare the values. Green tests show only the texts they name, not one that got lost.
 - **A refusal that changes shape needs the new shape asserted on every path that produces it.** A limit with a minute
   and an hour bucket started answering with a message (`422` + field error for forms, `429` + `Retry-After` + message
   for JSON) instead of the framework's bare `429`. The tests checked the message after the minute was used up; the hour
@@ -150,6 +158,11 @@ The most common failure in our reviews was not a bug in code but a test that sta
   time added up their counts (5 instead of 1, a false finding). Name such files per test (the test's name or an
   atomic counter), or run the probes with `--test-threads=1`. Also: `eprintln!` of a passing test is captured; read
   probe output with `-- --nocapture`.
+- **The sum of all `test result` lines counts child processes too.** A test that starts its own binary again prints a
+  second result, and one that is meant to fail there prints `FAILED` in a green run. Count with `-- --list`, or only the
+  lines with `0 filtered out` (966 in the sum, 619 tests); the exit code decides.
+- **Doctests need a build directory of their own when another build runs beside them** (`CARGO_BUILD_BUILD_DIR`). Else
+  all of them go red with "extern location … does not exist".
 - `cargo test` without `--no-fail-fast` stops after the first red test binary — counts look too small, and a
   mutation run can name the wrong test as its killer.
 - In Vitest `describe.each` multiplies tests; take counts from the reporter, not by counting `it(`.
@@ -301,6 +314,22 @@ assert a value that depends on the host (disk, memory, load, CPU count, hostname
 test, both sides of each threshold (89 % pass, 90 % warn, no measurement). Counter-proof: set the threshold to 0, as if
 every disk were full; the feature test stays green and the old one goes red at its status line.
 
+**A test that fails only on a busy machine usually measures the machine too:**
+- *Time limits.* Three seconds for an upload also measured the wait for its neighbors' uploads. Compare two pieces of
+  work with each other (a strip takes at most five times what a square takes), not one with the clock.
+- *Throttles.* A request that waits too long for its turn is answered `429` without being counted. Ask again one after
+  the other and assert the total, not how many of the parallel ones got through.
+- *Unexpected answers.* Match the statuses you expect and fail on any other by name. A `500` counted as "let through"
+  made a database out of connections look like a broken throttle.
+- *Query counts.* Freeze the clock around the measurement: a token notes its last use again after a minute, so a slow
+  run costs one query more.
+
+**"It was the load" is an explanation only once it is measured.** Keep the error text of every red run, in a log of its
+own per run; two red tests stayed unexplained because only their names were left. Then run the test alone against a
+slowed database (`docker update --cpus 0.1`, afterwards back to the number of cores: `--cpus 0` doesn't lift the limit),
+and in turns against the published version. Green while slow, or red only with the change: look for another cause. One
+such "load" was two tests that dropped each other's database (§6).
+
 ### 2.8 `response.cookie()` decrypts, so it doesn't show what the browser gets
 
 Symptom: a test asserts `response.cookie("locale") == Some("de")` for a cookie that must stay plaintext (read by a
@@ -352,6 +381,8 @@ pub fn count_queries() -> Arc<AtomicUsize> {
   "last_activity" < $1`) and the cache sweeps its locks now and then within a request; a counter that sees them makes
   the budget fail one run in five. Filter those statements in the counter (or switch the lottery off for the budget
   app), and prove it with 60 runs in a row. (laravel-rust 0.4.0.)
+- **Repeat with the built test program, not with `cargo test`.** Its path is in
+  `cargo test --no-run --message-format=json` (`executable`). One round takes seconds, so 60 in a row are cheap.
 - **Plant the counter-proof's query where the route really goes, as a real query.** A second call of a value memoized
   per request (`Methods::current()`) costs nothing, and the proof stays green for the wrong reason; plant
   `db::table(..).count()` in the function the route calls.
@@ -419,8 +450,9 @@ pub fn count_queries() -> Arc<AtomicUsize> {
 
 ## 4. Paths outside HTTP need their own tests
 
-`laravel_rust_localization::Scope` is a task-local set only by the `DetectLocale` middleware. In console commands,
-jobs, the scheduler or MCP calls `trans()` returns the raw key — the mail sent from the console had
+Up to laravel-rust-localization 0.8, `Scope` is a task-local set only by the `DetectLocale` middleware (from 0.9 on
+`lang::get!` works everywhere, `laravel-rust-backend` §6.1; test the language all the same). In console commands,
+jobs, the scheduler or MCP calls `trans()` returned the raw key — the mail sent from the console had
 `app.two_factor.mail.reset.subject` as subject, while all HTTP tests were green. For every action reachable from
 console/job/MCP write one test that goes exactly that way and asserts the translated text.
 
@@ -474,6 +506,14 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   fresh slot runs `CREATE DATABASE … TEMPLATE`, which rewrites the template on disk, and on a busy disk a new connection
   waits longer than the 5 s acquire timeout. Reproduced with an I/O-throttled Postgres (4 of 10 runs), gone with the
   test Postgres on `--tmpfs /var/lib/postgresql` in CI and the local CI script (0 of 60). Don't raise the timeout.
+- **Every throwaway database keeps its data in RAM**, locally and in the CI scripts, not only Postgres. Symptom: the
+  same full run takes 23 minutes once and 47 the next time, while the CPU is idle. Cause: the runs wait for a busy
+  disk. Rule: `--tmpfs` on the image's data directory: `/var/lib/postgresql` for PostgreSQL 18 and newer,
+  `/var/lib/postgresql/data` for older images, `/var/lib/mysql` for MySQL and MariaDB. On the wrong path the image's
+  own volume stays on disk and nothing says so: `docker inspect` must list no volume under `Mounts`. Give it a size
+  (`:rw,size=2g`); it counts towards the container's `--memory`. It removes the outliers, it doesn't make a run on an
+  idle disk faster (one package, one run each, December 2026: 1396 s in RAM, 2836 s on
+  disk, 1409 s on disk for the version before).
 - A package's tests bring their own driver under `[dev-dependencies]`; check which database they really use before
   writing "packages test on SQLite".
 - **SQLite slots and "database is locked" without waiting.** On SQLite, `refresh_database()` hands a test's slot to
@@ -527,7 +567,7 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   `SAVEPOINT laravel_savepoint_1 does not exist`: MySQL commits implicitly on DDL, so the transaction
   `#[laravel::test]` runs each test in is gone, and the application code's savepoint with it. Skip such a test on
   MySQL early, as the monitor package's own tests do, and run it on all three drivers before committing (locally
-  with a throwaway `mysql:8.4`), or it turns red only on the full run:
+  with a throwaway `mysql:8.4`, its data on `--tmpfs`), or it turns red only on the full run:
 
   ```rust
   // MySQL commits the test's own transaction on a schema change; PostgreSQL and SQLite show it.
@@ -804,7 +844,7 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
 - **A real deadlock needs an app without `refresh_database()`.** Build the test app without it, on a throwaway
   database of its own, never on the test slots: slots are reused, and rows committed on separate connections stay
   for the next test. Create it from an app at `DATABASE_URL` (`DROP DATABASE IF EXISTS` + `CREATE DATABASE`, a name
-  unique per run such as one with the process id, so parallel runs on one server don't collide), point a second app
+  unique per run **and per test**, see the next point), point a second app
   at it with `.with_env("DATABASE_URL", …)`, collect the results, drop the database, and only then assert: there is no
   async `Drop`, so an assert before the drop leaves the database behind. Migrate it in the test (`app.command("migrate:fresh --force").await.assert_successful()`) and
   commit the rows. Futures joined with `tokio::join!` in the test body then get pool connections of their own and
@@ -821,6 +861,13 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   with `Deadlock found when trying to get lock`, Postgres stays green. Keep it as a probe against throwaway
   databases, not in the suite: it depends on timing and needs a database of its own. Checked against laravel-rust
   0.3.0.
+- **The process id alone doesn't make a database name unique.** All tests of a file run as threads of one process. Two
+  tests with the same prefix (`races_<pid>`) dropped each other's database: red only when both overlap, so the full run
+  failed, 15 rounds afterwards were green, and it looked like load (`503` after 30 s). Started together, just those two,
+  they failed 12 of 12 times. Build the name from the test's own name plus the process id, and a folder likewise per
+  run. After each new test look for doubles:
+  `grep -rhoE 'on_own_database\("[a-z_]+"' tests | sort | uniq -d` prints nothing. Counter-proof: give two tests one
+  name and start only them.
 - **An ignored test without `refresh_database()` empties the contributor's database.** Such a test runs on the
   database `DATABASE_URL` names itself, not on a copy, and typically starts with `migrate:fresh --force`. `#[ignore]`
   is no guard: `cargo test -- --include-ignored` is a common habit, and the README tells contributors to point
@@ -920,6 +967,24 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   **different** holders as well as one: two first inserts for different keys meet in the index gap, one key doesn't.
   Two copies of one crate with the same version need their own `CARGO_TARGET_DIR` (§1): with a shared one, cargo
   mixed up the binaries, and the numbers of a whole series belonged to the other state.
+- **A lock order is proven by what the waiter doesn't hold, not by waiting for a deadlock.** Which side loses is the
+  database's choice, and a side that runs its transaction again stays green. Hold the rows in the test until the other
+  side waits (processlist), then show with `SELECT … FOR UPDATE NOWAIT` that it holds nothing that is needed next. Count
+  deadlocks over many pairs from the server, before and after:
+  `SELECT count FROM information_schema.INNODB_METRICS WHERE name = 'lock_deadlocks'`. "0 errors" may only mean that
+  the other side tried again.
+- **A test proves an order only on the databases where it goes red.** MySQL and MariaDB check a foreign key before they
+  take the row of an upsert, but not before that of a plain update, so a test of "log entry before count" with an upsert
+  is green there in both orders. Swap the order on every database the test names.
+- **One connection makes two requests take turns** (`DB_MAX_CONNECTIONS=1`, a database of its own). That hits a window
+  between a commit and the next query every time, on every database.
+- **A write that must happen once is tested with a lost answer.** Since laravel-rust 0.5 a statement outside a
+  transaction runs again after the connection drops (`laravel-rust-backend` §3.3). Put a small TCP proxy between the app
+  and PostgreSQL that lets the statement through and cuts the connection before its answer, then count the rows. Aim it
+  at the table in question: "the first `INSERT`" hit another table as soon as the order changed. Counter-proof: without
+  the transaction the row stands there twice.
+- **In tests every job goes to the default queue connection.** `MAIL_QUEUE_CONNECTION` has no effect there. To let a
+  queued mail fail, set `QUEUE_CONNECTION=database` and `DB_QUEUE_TABLE` to a table that doesn't exist.
 - **Load tests around sessions run with `SESSION_DRIVER=database`.** The test default `memory` leaves out exactly the
   writes that deadlock: ending other sessions, `destroy_others`, the session row of every request. A load test of
   "switch the second factor on" missed the deadlock in memory; with the database driver the old code failed 32 of
@@ -993,6 +1058,12 @@ Setup that works with the starter's Vite Plus:
   uses the same router singleton). A `page.ts` helper sets props per locale with the **real** `lang/*.json`, so every
   test runs in de and en. Components of a package that read `usePage` (a module switcher, a table) need `setPage(..)`
   in their tests too, or they fail on destructuring `undefined`.
+- **Test a package's pages against every shape of the shared props its apps may send.** laravel-rust-localization 0.9
+  shares texts by whole key (`translations['users.title']`), earlier versions by group (`translations.users.title`). The
+  lookup in the `i18n.ts` of eight packages knew only groups: the app's own wording and translated labels silently fell
+  back to the package's. Every package's own tests were green, and so were their reviews; the app that uses them found
+  it. Look the whole key up first, then the groups, and run the test on both shapes, for `t()` and for `label()`.
+  Counter-proof: with the old `i18n.ts` exactly the flat case goes red. Packages released together are tested together.
 - happy-dom applies no CSS: an element shown only below a breakpoint (`sm:hidden`) and its twin shown above it are
   both in the DOM. Assert both copies (`getAllBy…` with the expected count, `closest('.sm\\:hidden')`) instead of
   `getBy…`, and check the real layout in the browser.
@@ -1050,6 +1121,9 @@ Tests are not enough; look at the running app. What makes an E2E check count:
   before every `open` of such a link. Read the heading of each language's screenshot, don't trust the file name.
 - **Screenshots must show the final code.** A fix made during the E2E round (found on the screenshots) needs new
   screenshots of the fixed state; the old ones prove the bug, not the fix.
+- **An error page passes every negative check** (no overflow, no bare keys). Check first that the right page is there
+  (its heading), and read addresses from the navigation instead of guessing them. A red step is first the script's fault
+  (a button named otherwise, a toast over "Save"): look at the picture before reporting a bug.
 - A deletion answer ("ok") is no proof; check the effect (count before/after, 404 per id).
 - **Hidden records:** prove "not visible" on every list, filter, count and page text *and* in the page's props
   (`data-page`), for a seeded record that has a name and an action in the log — an empty table proves nothing.
@@ -1131,11 +1205,15 @@ No real devices or accounts: Playwright (`playwright-core` with `/usr/bin/chromi
 
 ## Review checklist
 
+- [ ] Throwaway databases run with their data directory on `--tmpfs`; `docker inspect` lists no volume (§5).
 - [ ] A test that forces an error through a schema change skips MySQL (implicit commit on DDL) or shadows the table
       with a temporary one there, and ran on all three drivers; a test for one driver says why it is skipped elsewhere.
 - [ ] Every retried transaction has a test that aborts it once with 40001/1213 and finds all or nothing.
 - [ ] Concurrency probes: the old code red on the same database first; every failure counted; different holders;
       session load with `SESSION_DRIVER=database`.
+- [ ] Own test databases and folders are named per test and per run; no name appears twice in `tests/`.
+- [ ] A red run called "load" has its error text kept and was measured on a slowed database and the published version.
+- [ ] A package's `i18n.ts` tested with flat and grouped shared texts, the old file as counter-proof.
 - [ ] Every negative check has a positive control in the same capture, and errors are asserted by their reason.
 - [ ] A back-off or retry delay tested while new work keeps arriving; the reset after success counter-proofed by
       removing its call.

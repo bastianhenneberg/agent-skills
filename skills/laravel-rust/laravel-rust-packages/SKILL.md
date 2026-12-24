@@ -39,31 +39,14 @@ their app. Its public API should read like Laravel's own: a person sees what hap
 Where Laravel names things with strings and hides things at runtime (`$hidden`, `__('validation.…')`,
 `tokenCan('posts:read')`), a package of ours uses Rust's types. Four rules, each found in a released package:
 
-1. **Errors have a name: `MESSAGES`.** Every error a package reports as text (a validation message, a refusal) is a
-   documented `pub const` *and* appears in one exported list, name → English text, the names prefixed with the
-   package (`mcp_access_area_closed`). `laravel_rust_support::messages!` declares both from one list, and refuses
-   two messages with the same text:
-   ```rust
-   laravel_rust_support::messages! {
-       prefix = "mcp_access_";
-
-       /// The error under `areas` when a new token would reach none.
-       AREAS_REQUIRED = "Choose at least one area.";
-       /// The error under `areas` when a new token would reach an area its holder may not reach.
-       AREA_CLOSED = "You have no access to this area.";
-   }
-   // MESSAGES == [("mcp_access_areas_required", …), ("mcp_access_area_closed", …)]
-   ```
-   The app hands this list to its translator (`add_validation_template(name, english)`,
-   `ValidationTranslator::with_templates(.., app_list.chain(pkg::MESSAGES.iter().copied()))`) and translates under
-   `validation.<name>`. It never keeps a copy of the English text. **Why:** the framework's validation errors carry
-   only their English text (laravel-rust 0.2.0 and 0.3.0), so an app that copies the text loses its German translation silently
-   the day a patch changes the wording. With the list from the package, the name stays and the text travels with it.
-   A new message joins the list (Added, a patch); renaming one is breaking. The app tests that every name of the list
-   has a text in each of its languages.
-   A package that still writes `MESSAGES` by hand tests that every `pub const …: &str` of `src/` is in the list,
-   scanning the whole file from `pub const ` to `";` (rustfmt moves a long text below its name), with a
-   counter-proof; with `messages!` the list can't miss one.
+1. **Messages are English text, and the package brings its translations** (from laravel-rust 0.5 on). Every error goes
+   through the framework: `invalid!(areas => lang::get!("Choose at least one area."))`, a rule's
+   `.message("…")`, a field's `label = "tenant slug"`. `lang/de.json` in the crate (and in `include`) holds the German
+   by that English text, registered in the provider with `app.translations(laravel::embed!("lang"))`. The app changes
+   or adds a language in its own `lang/<locale>.json`, which wins. A text that callers compare is a documented
+   `pub const`. Never translate a bare field name (`laravel-rust-backend` §6.2a). Test: every message and label of
+   `src/` has its German text, with a counter-proof. Until then packages exported a list `MESSAGES`; it is gone, and the
+   Upgrading notes say which `validation.*` keys an app deletes.
 2. **Secrets are types with a redacted `Debug`.** A plain token, a key, a stored hash: a newtype whose `Debug` prints
    `Name([redacted])`, without `Serialize` or `Display`, read through a method that says so (`expose()`), as the
    framework's `PasswordHash` and `RememberToken` do. Every public struct that holds a secret, or a request's
@@ -80,7 +63,7 @@ Where Laravel names things with strings and hides things at runtime (`$hidden`, 
    compile error instead of a silent 403. A name that really arrives as text (a form, a stored row) is parsed once at
    the edge; names the app registers as text are checked in `boot` (unique, declared, well-formed), so the app doesn't
    start with a mistake.
-4. **Public lists are slices.** `pub const MESSAGES: &[(&str, &str)]`, not `[(&str, &str); 4]`: an array's length is
+4. **Public lists are slices.** `pub const AREAS: &[(&str, &str)]`, not `[(&str, &str); 4]`: an array's length is
    part of its type, so a fifth entry would break every app that names the type. A fixed-size array is right only for
    the variants of an exhaustive enum (`Expiry::ALL: [Expiry; 4]`), where a new variant breaks anyway; an enum marked
    `#[non_exhaustive]` lists its variants as a slice.
@@ -184,11 +167,10 @@ A package takes these from the crate instead of keeping its own copy (checked wi
 |---|---|---|
 | Pages and `<package>:ui` | `Pages`, `pages!` (above) | a hand-written writer |
 | Is this field, header or parameter a secret? (logs, records) | `is_secret_name`, or `SecretNames::default().also(..).except(..)` when the app may add or take out names; `REMOVED` (`[removed]`) as the stored value | an own list: lists drift apart, and a name one package hides leaks through another |
-| Whom a rate limit counts | `ClientKey::from(request.ip())` in the key: IPv6 by its /64 (RFC 4291, RFC 6177) | `request.ip()` raw: an IPv6 client changes address inside its /64 and gets new attempts |
+| Whom a rate limit counts | the framework's `request.ip_network()` (0.5) in the key: IPv6 by its /64 (RFC 4291, RFC 6177) | `request.ip()` raw: an IPv6 client changes address inside its /64 and gets new attempts |
 | Storing a random secret (token, code, link) | `sha256_hex`, compared with `same_hash` (constant time) | `sha2` + `hex` + `subtle` by hand; never for passwords, they need the framework's slow hash |
 | Making a random secret | `random_token(len)`, which returns `NoRandomness` | `laravel::str::random`, which panics when the system has no randomness |
 | Handing a secret to its client once | `PlainSecret` (only `expose` shows it; `Debug` prints `[removed]`) | an own plain-text type per package |
-| The package's error texts | `messages!` (§0, rule 1) | a hand-written `MESSAGES` |
 | A page for the app's menu | `MenuItem::new(label, href, flag)` (§4) | an own `MenuItem` struct |
 
 A name newly counted as a secret can change what a package records; say so in the changelog under Upgrading, with
@@ -636,7 +618,7 @@ after them (laravel-rust 0.1.4 to 0.3.0):
 - A route parameter not named like the bound model (`{token}` for `ApiToken`) → 500 at runtime (§9).
 - `derive(Debug)` on a struct with a plain token or a request's headers → the token lands in the log (§0, rule 2).
 - An app that translates a package's errors by a copy of their English text → a patch with new wording drops the
-  translation silently; take `MESSAGES` (§0, rule 1).
+  translation silently; the package brings its own (§0, rule 1).
 - `pub const LIST: [T; N]` → the next entry is a breaking change; a slice (§0, rule 4).
 - A `typescript` feature (ts-rs derives behind `cfg_attr`) for types an app's `#[derive(Page)]` passes on → name
   each type for the package's area with `#[ts(rename = "McpToken")]`, because every page's types share one
@@ -704,7 +686,7 @@ after them (laravel-rust 0.1.4 to 0.3.0):
 - A limit refused with `TooManyAttempts` (`.await??`) → a browser form gets the framework's bare 429 page, a JSON
   client "Too Many Attempts." without the wait. Refuse as a field error with the seconds, as the login throttle does:
   an `InvalidInput` under a field every form of the operation has, with a message constant holding `:seconds` (and a
-  one-second variant) in `MESSAGES`, so localization translates it from the template with no app code. Give it status
+  one-second form) translated by the package. Give it status
   422: framework and localization send a form back with its errors only at 422. For JSON turn it into 429 with
   `Retry-After` in an `Errors::respond` hook the provider registers, recognized by a private marker type wrapped around
   the input (`anyhow::Error::new(invalid).context(Marker { seconds })`: `laravel::Error::downcast_ref` reaches both).
@@ -733,8 +715,9 @@ after them (laravel-rust 0.1.4 to 0.3.0):
 - [ ] Who-may checks go through a trait/gate the app implements; no app roles or admin names in the package.
 - [ ] Texts de + en inside the package; props, component names, keys and required shadcn components treated as semver API.
 - [ ] No private type in a public signature; `i64` ids.
-- [ ] Errors as documented constants and in `MESSAGES` (names prefixed with the package); the app takes the list, no copy of the text (§0).
-- [ ] Secret names, rate-limit keys and stored random secrets through `laravel-rust-support` (`is_secret_name`/`SecretNames`, `ClientKey`, `sha256_hex`/`same_hash`), no own list or hash.
+- [ ] Messages through `lang::get!`, rules and labels, with the package's own `lang/de.json`; no bare field names (§0).
+- [ ] Secret names, rate-limit keys and stored random secrets through `laravel-rust-support`
+      (`is_secret_name`/`SecretNames`, `sha256_hex`/`same_hash`) and `request.ip_network()`, no own list or hash.
 - [ ] Every secret a newtype with redacted `Debug`; no `derive(Debug)` on a public struct holding a secret or request headers; a `{:?}` test with counter-proof per type (§0).
 - [ ] Check paths take the declared type; names arriving as text are checked in `boot` (§0).
 - [ ] Public lists are slices, not arrays of fixed length (§0).

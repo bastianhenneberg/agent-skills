@@ -98,6 +98,9 @@ All green locally **with the toolchain CI pins** (a newer clippy finds more), th
 - Translations: no key in only one language, no key nothing uses
 - Generated files current (`wayfinder:generate --check`)
 - Once per release or larger step: the gates in a **fresh clone**, so nothing depends on local leftovers.
+- **While building, run the tests of what you change; the full run comes once, on the final commit**, and is mandatory
+  before every release, tag and merge to main: every job, with the tests per feature. A commit after it needs a new
+  run (`laravel-rust-project-setup` §4).
 
 Details and CI setup: `laravel-rust-project-setup`.
 
@@ -193,7 +196,7 @@ must not miss:
 - [ ] Plan answered §2; deviations from it named.
 - [ ] Four cases per endpoint/tool; permission before input; counter-proof red without the fix.
 - [ ] Test count before → after, both stated.
-- [ ] All gates of §5 green with CI's toolchain; CI green after the push.
+- [ ] All gates of §5 green with CI's toolchain, the full run on the final commit; CI green after the push.
 - [ ] Queries, response time, bundle size reported.
 - [ ] E2E matrix done, screenshots looked at, test account deleted.
 - [ ] Fresh review green; readability checked; small findings fixed.

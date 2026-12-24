@@ -299,7 +299,8 @@ weekly). Jobs:
 Tests that need a database bring a Postgres service in every job that runs them
 (`services: postgres`, `DATABASE_URL=postgres://postgres:postgres@localhost:5432/laravel`); a package with no
 database (localization) needs none. `rust-version.yml` proposes the newest stable once a week as a pull request.
-`scripts/rust-like-ci.sh` runs the Rust job's steps locally with the pinned version, against a Postgres of its own.
+`scripts/rust-like-ci.sh` runs the Rust job's steps locally with the pinned version, against a Postgres of its own
+(data on `--tmpfs`, `laravel-rust-testing` §5).
 It runs nothing else: before a release is handed to review, also run what the other jobs call, each in CI's version
 (spelling, cargo-shear, cargo-deny, the frontend's `npm ci`/`audit`/`types:check`/`check`/`test`, MSRV, laravel-rust
 minimum). A job that only GitHub ran turned red after the review twice (shear, spelling).
@@ -422,7 +423,8 @@ found before the publish). Check it the way a packager would: unpack the `.crate
    `laravel-rust =0.1.3`, while the framework's own MCP was still an unmerged pull request. Check:
    `https://crates.io/api/v1/crates/<name>/owners` against the owners of `laravel-rust`, and whether the commit in
    the `.crate`'s `.cargo_vcs_info.json` exists in the named repository (`gh api repos/<repo>/commits/<sha>`).
-1. The release commit is green in CI, and the package and the app that uses it passed one review together (§2). For
+1. The release commit passed the full run of **every** job, with the tests per feature, on exactly this commit (a
+   commit after the run needs a new one); it is green in CI, and the package and the app that uses it passed one review together (§2). For
    every release after the first, `cargo semver-checks` against the published version agrees with the version number
    (§2).
    **Before any publish, prove the exact release commits in the starter app** (or the app the package is made for):
@@ -445,9 +447,16 @@ found before the publish). Check it the way a packager would: unpack the `.crate
    the one crates.io names (`https://crates.io/api/v1/crates/<sibling>/<version>`). Start from the lock the tests
    ran with (the one resolved with the patch), not from an older one in the history: resolved anew from an older
    lock, cargo keeps that lock's versions of third-party crates, and the published package was never tested with
-   them (seen with laravel-rust 0.3: 16 crates one patch version below the tested lock). Check it by comparing the
+   them (seen with laravel-rust 0.3: 16 crates one patch version below the tested lock). When `cargo update -p` doesn't
+   find a path entry, write `source` and `checksum` from the index into the lock yourself; `cargo metadata --locked`
+   says whether it holds. Check it by comparing the
    `(name, version)` pairs of both locks: only the siblings may differ, and only in `source` and `checksum`. Commit that, and review, rebuild
    and publish **that lock commit**: the release hash of a dependent package is fixed only after it, never before.
+   In a chain of packages each gets its own lock commit right before its release, and `git diff --stat <reviewed> HEAD`
+   shows only `Cargo.lock`. The reviewer packs that commit themselves in a fresh clone and compares the sha256 with the
+   builder's; one that only repeats the builder's number proves nothing.
+   **Dev-dependencies count for the order too:** `cargo package` resolves them, so a package that needs a sibling only
+   in its tests still comes after it.
    **The package's own entry in `Cargo.lock` follows the version only when cargo runs.** Symptom: after the release
    commit raises `version` in `Cargo.toml`, the next local build rewrites one line of `Cargo.lock`, the package's own
    version; a release commit without that line fails every `--locked` step of CI. Cause: nothing ran cargo between
@@ -565,6 +574,9 @@ Everything else (layout, lints, README outline, CHANGELOG, semver, reviews) is a
   any commit after the review, even one touching only `package.json`, changes both hashes. Put everything of the
   release into the release commit before the review; if something came after, unpack both and `diff -r` (only
   `.cargo_vcs_info.json` and that one `checksum` line may differ), and report the hashes of the release HEAD.
+- Raising `package-lock.json` with an old npm → 11.6.2 dropped the `libc` fields of all optional packages (28 → 0), and
+  `npm ci` may then pick the wrong binary. Use a current one, `npx npm@latest install --package-lock-only`, and count
+  `"libc"` in the file before and after.
 - Hashing a `.crate` in a clone that lies below a folder with `.cargo/config.toml` holding `[patch.crates-io]` → cargo
   reads every config up the path, so `cargo package` resolves with the patch, rewrites the lock it packs
   (`[[patch.unused]]` or a path entry) and the sha256 differs from a clean clone's and from crates.io's. Hash only in
@@ -621,7 +633,10 @@ Everything else (layout, lints, README outline, CHANGELOG, semver, reviews) is a
 - [ ] Cargo.toml: English description, MIT, repository, readme, ≤ 5 keywords of ≤ 20 characters each (checked by hand, the dry run doesn't), valid categories, anchored `include` list with the UI folders, docs.rs features with the driver, dependency comments with checked licenses; framework minimum proven by the minimum job; `cargo package` file list read.
 - [ ] package.json (with a UI, or Wayfinder's runtime) private, only for the checks; `npm audit` clean; its version
       follows the crate's, kept by a test.
+- [ ] Full run of every job, with the tests per feature, on the release commit itself (§3 Releasing).
 - [ ] Before the publish: the starter (or the target app) built and tested against the exact release hashes.
+- [ ] Packages with pages: tested in the app together with the versions they are released with (shared props included).
+- [ ] The reviewer's own sha256 of the final commit equals the builder's; since the reviewed commit only `Cargo.lock`.
 - [ ] No dead `pub` item; framework workarounds in one place, each with the condition to remove it.
 - [ ] Crate name free on crates.io (checked before naming the repository and before the first publish), and not the bare name of a framework part.
 - [ ] CHANGELOG entry for the version; crate and tag versions equal; tag pushed after the publish.

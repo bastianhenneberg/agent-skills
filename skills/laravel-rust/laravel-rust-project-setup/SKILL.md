@@ -148,11 +148,22 @@ and origin kept, unused parts left out) than waited for.
   1.99 and an error on 1.100. Write code that needs neither (`unwrap_or_else(|error| panic!(…))` in such helpers).
 - **Reproduce CI locally:** a script (`scripts/rust-like-ci.sh`) runs fmt, clippy and tests in `rust:<version>` with
   `rustup component add rustfmt clippy`, `--user $(id -u):$(id -g)`, CARGO_HOME/target under `~/.cache`, and its own
-  Postgres in its own Docker network. Run it before every push, next to the local toolchain. It mounts only the
-  checkout: a `[patch]` pointing outside it must be copied in for the run.
+  Postgres in its own Docker network, the data on `--tmpfs` (`laravel-rust-testing` §5). Run it before every push to
+  main, next to the local toolchain. It mounts only the checkout: a `[patch]` pointing outside it must be copied in
+  for the run.
+- **One full run, on the final commit.** While building, run the tests of what you change; the full run of **every**
+  job, with the tests per feature, is mandatory on the final commit before every release, tag and merge to main. A
+  commit after it needs a new run. Between releases a job that builds each feature alone may only lint. Reason: full
+  runs on intermediate states queue up on a shared machine, and they prove nothing about the commit that ships.
+- **Watch the disk of the build cache.** A job that builds every feature on its own fills its target directory with
+  hundreds of gigabytes, and a full disk breaks every other build on it. `df -h` before a long run; empty that job's
+  own `target` and build directory after the last one, never while a run is going.
 - **The same goes for Node:** run frontend steps in `node:<the version in ci.yml>` too. `node --test js/` works on
   Node 26 and fails on Node 24 (the directory is taken as a file) — name the test files.
 - A second job on `stable` with `continue-on-error` and a `::warning::` shows new lints without turning main red.
+- **On the day of a new Rust version its Docker image isn't there yet.** The job on stable then ends in its warning and
+  has checked nothing. When `rust:<stable>` is missing, take the pinned image, run
+  `rustup toolchain install <stable> --profile minimal -c clippy -c rustfmt` in it and set `RUSTUP_TOOLCHAIN`.
 - **Automated toolchain bumps with `GITHUB_TOKEN`**: a push touching `.github/workflows/` is rejected (no
   `workflows` permission) — hence the version lives outside `ci.yml`; events caused by `GITHUB_TOKEN` start no
   workflows except `workflow_dispatch`/`repository_dispatch` — so `ci.yml` has `workflow_dispatch` and the bump
@@ -303,6 +314,9 @@ and origin kept, unused parts left out) than waited for.
   path package poisons the cache ("no `X` in the root"). For throwaway clones set both
   `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` (≈ 7 GB, delete afterwards); after an accident `cargo clean -p <pkg>`.
   To start warm, copy the existing target with `cp -a --reflink=auto` into your own directory.
+- **Throwaway builds without debug info and incremental files:** `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=0`,
+  `CARGO_PROFILE_TEST_DEBUG=0`. Without them the build directory for four packages took 46 GB. Old test programs stay
+  behind after every change of the app's crate (18 of 36 GB), so look at the size between runs, not only at the end.
 - **Gates count only from a fresh clone** too (`git clone`, `--locked`): ignored `.env`, `public/build`, `node_modules`
   make local gates green that fail in CI. `cargo package` refuses a dirty tree: run it (and a remote CI run of a
   worktree) on the committed state, not with uncommitted files around.
@@ -336,4 +350,4 @@ and origin kept, unused parts left out) than waited for.
 2. Every crate depending on `laravel-rust` allows the new version; `Cargo.lock` holds exactly one `laravel-rust`.
 3. Our packages bumped first (semver-major when framework types are public), app via `[patch]` until published.
 4. Optional changes adopted with a measurement (e.g. new indexes), migrations safe on fresh and old databases.
-5. Full gates incl. `rust-like-ci`; learnings re-checked and their version stamps raised.
+5. Full gates incl. `rust-like-ci` and the tests per feature, on the final commit (§4); learnings re-checked and their version stamps raised.

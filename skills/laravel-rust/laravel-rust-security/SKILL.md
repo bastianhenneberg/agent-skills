@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-security
-description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, lockout, credential stuffing), second-factor and recovery-code storage, one check per path (side paths, field listeners, security stamps, ending sessions and remembered browsers, one lock order, the log in the change's transaction), untrusted request data (host/IP fallbacks, values that follow the host, on-demand certificate gates, derived database connections, DNS answers), tenant and provisioning database roles, child process environments and restoring a dump as the app's role, routes hidden like an unknown path, secrets in logs, `Debug` and error texts, constant-time comparison, code a package generates, admin/MCP tools that change accounts, look-alike names, uploads, downloads of personal data, security headers and a strict nonce CSP, passkeys, Reverb channels. Use when building or reviewing sign-in, registration, reset, 2FA, rate limits, access gates, API tokens and OAuth grants, account-changing admin or MCP tools, tenant provisioning, response headers/CSP, real-time channels, or anything that logs request or mail data.
+description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, lockout, credential stuffing), second-factor and recovery-code storage, one check per path (side paths, field listeners, security stamps, ending sessions and remembered browsers, one lock order, the log in the change's transaction, listeners that must not decide whether a guess counts), untrusted request data (host/IP fallbacks, values that follow the host, on-demand certificate gates, derived database connections, DNS answers), tenant and provisioning database roles, child process environments and restoring a dump as the app's role, routes hidden like an unknown path, secrets in logs, `Debug` and error texts, translations every guest can read, constant-time comparison, code a package generates, admin/MCP tools that change accounts, look-alike names, uploads, downloads of personal data, security headers and a strict nonce CSP, passkeys, Reverb channels. Use when building or reviewing sign-in, registration, reset, 2FA, rate limits, access gates, API tokens and OAuth grants, account-changing admin or MCP tools, tenant provisioning, response headers/CSP, real-time channels, or anything that logs request or mail data.
 ---
 
 # Laravel Rust: security traps
@@ -48,7 +48,7 @@ counter.
 // right — counted atomically before bcrypt; cleared on success
 let key = format!("login:{}|{}", login.email, login.request().ip());
 if let Err(throttled) = rate_limit::attempt(&key, LOGINS).await? {
-    invalid!(email => trans_with("auth.throttle", [("seconds", retry_seconds(throttled.retry_after()))]));
+    invalid!(email => lang::get!("auth.throttle", seconds = retry_seconds(throttled.retry_after())));
 }
 let user = auth.validate(&login.email, &login.password).await?;
 // … on success:
@@ -125,6 +125,31 @@ against the account's own few codes, and only when the input looks like such a c
 stored in history; otherwise enable `encrypt_history` and call `inertia::clear_history()?` after the state change.
 See `laravel-rust-inertia`.
 
+### 2.2a Every page brings all of `lang/`, a guest's too
+
+**Symptom:** the HTML of the sign-in page holds the words of the audit log, the mails and the MCP tools' descriptions,
+and with them the fact that there are hidden accounts.
+**Cause:** from laravel-rust-localization 0.9 on, `inertia::shared()` shares every text of the app's `lang/`, whoever
+asks, no longer only the groups you name. Texts registered with `app.translations(..)` are not shared; the server finds
+them all the same.
+**Rule:** what only the server says (audit log, mails, MCP tools, refusals, validation, console) goes into a folder of
+its own, under the same keys, registered at the start of `with_services`:
+
+```rust
+app.translations(laravel::embed!("lang-server/app"));
+#[cfg(feature = "mcp")]
+app.translations(laravel::embed!("lang-server/mcp"));
+```
+
+- Each folder holds flat `<locale>.json` files with whole keys (`"audit.hidden_account": "…"`); subfolders are ignored.
+- A later set replaces a text of an earlier one, and `lang/<locale>.json` wins over all of them.
+- A text a page shows as well stays in `lang/`, and so do the administration's pages: a guest still gets those, so word
+  them so that they give nothing away.
+
+**Test:** request a guest's page in each language; no key of `lang-server/` is among its texts, the server still
+translates each of them, and one text the page needs is there (or an empty page passes). Counter-proof: put one key back
+into `lang/`. In the starter the sign-in page shrank from 14.1 to 7.5 kB gzip (laravel-rust 0.5, localization 0.9).
+
 ### 2.3 Compare secrets in constant time
 
 A token, a signature, an API key or a stored digest compared with `==` returns at the first differing byte, and the
@@ -179,7 +204,7 @@ let changed = update!(User::query()
 })
 .await?;
 if changed == 0 {
-    invalid!(email => trans("auth.registration.invalid"));
+    invalid!(email => lang::get!("auth.registration.invalid"));
 }
 user.name = input.name; // the in-memory model is NOT updated by a query update — mail::to(&user) would use the old name
 ```
@@ -583,6 +608,12 @@ Reviewing:
 JOIN pg_roles g ON g.oid = m.grantor WHERE m.member = 'provisioner'::regrole`.
 
 (PostgreSQL 16–18.)
+
+**A clean-up doesn't recognize its own by the name.** Discarding a half-made tenant dropped the role and the database
+that carried the tenant's name, also when they had been there before and belonged to someone else. Set a mark in the
+same step that creates the thing (a comment on the role, a row written with it), bound to your own record, and delete
+only what carries it. Test with a foreign role of the same name: it and its database stay (laravel-rust-multi-tenant
+0.6).
 
 **Reading `std::env` directly is right here.** `writing-laravel-rust-apps` puts environment access in `src/config/`,
 and for settings that holds. A child process's environment is an allowlist built from the parent's real environment
@@ -1061,6 +1092,47 @@ Test each path with a trigger that refuses inserts into the log table
 (`CREATE TRIGGER … BEFORE INSERT … EXECUTE FUNCTION refuse()`): error answer, no success toast, record unchanged,
 no log or audit entry, no mail; and prove the test red against the old order. Checked against laravel-rust 0.3.0.
 
+### 7.8a A listener must not decide whether a guess counts
+
+**Symptom:** the lock after 100 wrong passwords never comes, and the hundredth try with the right password signs in. Or
+a wrong password answers `500` for an address that has an account and `422` for one that has none.
+**Cause:** the counter, the lock or the used-up code is written in one transaction with an event or a mail, or after
+them. An `at_dispatch` listener that fails rolls the count back; one that fails before the count keeps it from being
+written; and its error, passed on with `?`, comes only for accounts that exist, or only for the right password of a
+locked one. That is an account oracle.
+**Rule:** the transaction holds only the log entry, then the counter, then the marks (locked, code used), in this order.
+Events and mails follow after it, each on its own, and an error is reported, not passed on:
+
+```rust
+let stored = db::transaction(async |_| {
+    log::write(&entry).await?;
+    let failures = count_failure(&account).await?;
+    lock_at_the_limit(&account, failures).await
+})
+.await?;
+
+reported(SignInFailed { user_id: account.id }.dispatch()).await;
+if stored.locked_now {
+    reported(mail_about_the_lock(&account)).await;
+}
+
+/// Awaits a step after the count; its error goes to the log, not into the answer.
+async fn reported(step: impl Future<Output = laravel::Result<()>>) {
+    if let Err(error) = step.await {
+        laravel::report(error);
+    }
+}
+```
+
+Not through `db::after_commit`: when one callback fails, the framework skips the ones after it (0.5) and the transaction
+returns an error, so a failing listener takes the owner's mail about the lock with it. The same goes for signing out:
+end the session first, then write the entry and dispatch the event.
+**Test:** an app with a listener that always fails, once waiting for the commit and once `listen_at_dispatch`, and one
+whose mail queue is broken: the count rises, the hundredth try locks, the mail goes out. Compare status, headers, JSON
+and form answer for an unknown address, a wrong password and the right one of a locked account. Assert the stored state
+**before** the answer, or the test stops at the `500` and never shows whether the count was lost. Counter-proof: the old
+order; every case must go red (laravel-rust-authentication 0.19, red 16 of 16 on four databases).
+
 ## 8. Uploads
 
 `image::resize_to_fill(256, 256)` on a 500×1 PNG scales to 128 000×256 first: a 132-byte upload burns 12 s CPU and GBs
@@ -1423,6 +1495,11 @@ the member the session names.
 - [ ] No secret inline in a statement whose text reaches an error; only `DatabaseError` words reported.
 - [ ] A clean-up that destroys decides on what it read after its lock, in the lock's transaction.
 - [ ] A security log entry that makes a change visible is written in the change's transaction, on every path.
+- [ ] No listener, event or mail decides whether a guess counts, a factor is used up or a lock is set: only log, counter
+      and marks in the transaction, the rest after it, each reported on its own; answers compared with a failing
+      listener.
+- [ ] Nothing only the server says lies in `lang/`; a test reads a guest's page for the keys of the server's folder.
+- [ ] A clean-up deletes only what carries its own mark, not what has the right name.
 - [ ] Recording uploads allow the containers browsers write (WebM/MP4 sniff as `video/*`), proven with a real recording.
 - [ ] No shared real-time channel for a group whose membership can end: broadcast to each member's own channel, the
       recipients read after the change's lock; a live test proves a removed member hears nothing more.

@@ -143,6 +143,11 @@ button disabled, and the console says "Encryption is not supported in this envir
 an app over HTTPS or `localhost`, or start Chrome with `--unsafely-treat-insecure-origin-as-secure=http://<host>:<port>`;
 when a visit hangs despite a `200`, read the console before suspecting login, cookies or CSRF (Inertia 3).
 
+**Shared translations are readable too, for a guest as well.** From laravel-rust-localization 0.9 on every page carries
+all of the app's `lang/`, by whole key (`translations['app.title']`, no longer `translations.app.title`). Keep what only
+the server says in a folder of its own (`laravel-rust-security` §2.2a), and look a text up by
+`translations[key] ?? key`.
+
 ### 2.5 `props! { x }` shorthand only borrows
 
 For a nested `Props` value write `x => x`; the shorthand borrows, and the nested value then lacks `Serialize`.
@@ -558,6 +563,7 @@ before and after with `jq -S 'del(.version)'`.
 - [ ] No `prefetch` on links whose visit has a server side effect.
 - [ ] Pages with a stricter `Referrer-Policy` are left by full page loads only (plain links, 409 redirects).
 - [ ] Behind a proxy, 502/504 count as no connection (Inertia `onHttpException`, service worker); the app's own 500/503 stay visible.
+- [ ] No text only the server says in the shared `translations`; checked on a guest's page.
 - [ ] Secrets not in `useForm` defaults, not in props that stay in history.
 - [ ] Forms send every shown box and checkbox list explicitly (`false`, `[]`); hidden boxes not at all.
 - [ ] No native date inputs; calendar months, weekdays and labels in the app's language; calendar lazily loaded.

@@ -223,7 +223,12 @@ absent and listed under `onceProps`. Share only the groups every page needs; pag
 laravel-rust-localization does this itself: `translations_once` since 0.5.2, on by default since 0.6 (a partial reload
 brings the translations only when it asks for `translations`). With it on, the language menu calls
 `router.flushAll()` after a change, or the client keeps the old language's texts; a middleware that switches the
-language uses `scope.with_locale(..)`, since a new `Scope::new(..)` drops the setting (`laravel-rust-backend` §6.2).
+language uses `scope.with_locale(..)`, since a new `Scope::new(..)` drops the setting (`laravel-rust-backend` §6.2);
+from 0.9 on it calls `switch_to_locale_of(..)`.
+**Measure the full load and a navigation separately.** The texts travel with the first page of a language and with every
+full reload, not with an Inertia navigation. From 0.9 on they are all texts of `lang/`: a page grew from 7.8 to 14.9 kB
+gzip on a full load and stayed the same on a navigation. Measure behind the deployment's compression, since the raw size
+more than doubled; and keep what only the server says out of `lang/` (`laravel-rust-security` §2.2a).
 
 **Guest pages download the app frame.** Symptom: the sign-in page's JavaScript is as big as a page inside the app;
 `public/build/manifest.json` shows the app layout (sidebar, navigation, their icons) among the static imports of the

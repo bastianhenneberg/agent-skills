@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-backend
-description: Backend patterns and traps for Laravel for Rust apps beyond the starter skills — i64 ids, one action per operation shared by handler, console and MCP, stale models after query updates, transactions and row locks (rules across rows, get-or-create in someone else's transaction, retried transactions and what the request remembers, MySQL snapshots and index-only locks), unique checks, migrations that move or rename data, enum columns with unknown values, input structs (left-out fields, format rules, times from input that overflow, unknown enum values), runtime module switches as typed feature flags, per-user and per-mail language with laravel-rust-localization (scopes, cookies, plurals, background tasks), mail and job timeouts, the context per database, errors whose headers exist only after the response boundary, console commands, WebSockets, and error pages rendered after all middleware. Use when writing handlers, actions, models, migrations, input structs, feature flags, localization, mail, jobs, console commands or fallback routes.
+description: Backend patterns and traps for Laravel for Rust apps beyond the starter skills — i64 ids, one action per operation shared by handler, console and MCP, stale models after query updates, transactions and row locks (rules across rows, get-or-create in someone else's transaction, retried transactions and what the request remembers, MySQL snapshots, index-only locks and lock paths, writes repeated after a lost connection), unique checks, migrations that move or rename data, enum columns with unknown values, input structs (left-out fields, format rules, times from input that overflow, unknown enum values), runtime module switches as typed feature flags, per-user and per-mail language with laravel-rust-localization (cookies, plurals, field labels, background tasks), mail and job timeouts, the context per database, errors whose headers exist only after the response boundary, console commands, WebSockets, and error pages rendered after all middleware. Use when writing handlers, actions, models, migrations, input structs, feature flags, localization, mail, jobs, console commands or fallback routes.
 ---
 
 # Laravel Rust: backend patterns and traps
@@ -293,6 +293,47 @@ check holds. Read a column outside every index under the lock (`is_system`), or 
 race on its own connections, after `ANALYZE TABLE` in the test's own database, and don't rely on the optimizer's
 choice: in the measurement only MySQL went red, MariaDB stayed green only because its optimizer read the row.
 
+**MySQL and MariaDB lock the way to a row, not only the row** (laravel-rust 0.5, MySQL 8.4, MariaDB 11.8). Symptom:
+disconnecting a client while another request exchanges its code answers `500` with `1213`, though both sides lock "the
+same rows" (17 of 120 pairs). Cause: `FOR UPDATE` over a secondary index (all tokens of a holder) locks the index entry
+first and then the primary key; a delete or update by key takes the key first and the index entry after it. Each side
+holds one half of the same row. Rows a filter reads and throws away are locked too. **Rule:** every path locks the same
+rows the same way. Read the keys without a lock before the transaction, then lock by primary key in the package's one
+order, and check the locked rows again:
+
+```rust
+let ids: Vec<i64> = Token::query().filter(Token::grant_id.eq(grant.id)).order_by(Token::id).pluck(Token::id).await?;
+// in the transaction, on every path:
+let held = Token::query().filter(Token::id.is_in(&ids)).order_by(Token::id).lock_for_update().get().await?;
+```
+
+One helper per table (`hold_all(ids)`) that all writers call keeps it that way. Where a parent is deleted and its
+children go by `cascade_on_delete`, lock first the children another path locks first. What stays is a missing row:
+a lock on a key that isn't there locks a gap, at the end of the table when the newest row is gone, right where others
+insert. No order helps there, only running the transaction again (`transaction_with_attempts`). Counter-proof: one path
+back to the lock over the index, and the race test (`laravel-rust-testing` §6) goes red on MySQL.
+
+**A function that runs its transaction again says so in its docs.** Listeners with `at_dispatch` run once per attempt:
+what they write to the database rolls back with the failed attempt, a mail sent at once or an HTTP call doesn't. The
+caller doesn't see that, so the doc comment of every public function around `transaction_with_attempts` names it.
+Counter-proof in a test: abort the first attempt and count the listener's calls (2) and its rows (1).
+
+**A single statement outside a transaction may run twice** (laravel-rust 0.5, `database.md`). When the connection drops,
+the framework reconnects and runs the statement once more, writes included; inside `db::transaction` it never does. If
+only the answer was lost, `count + 1` counts twice, an insert stands there twice, and "did this call delete the row?"
+answers no for the call that did. Put counters, log entries and every write whose row count decides something into a
+transaction, even when it is one statement; a unique index covers the rest. Test: `laravel-rust-testing` §6, a proxy
+that swallows the answer.
+
+**An insert that names a parent locks the parent.** A log entry with a foreign key to `users` takes a shared lock on
+that user's row. In a transaction that also writes a counter row, insert the entry first, so that the order stays
+`users`, then the package's own rows, as on every other path.
+
+**An app's hook that records a change runs inside the change's transaction**, under its lock, and only when something
+changed. Let `revoke` and `remove` return `bool`, "was it this call?": of two at once only one writes the log entry.
+And hand the reason for a refusal out of the transaction as its result. Reading it again afterwards decides on a state
+that may be another one by now: a wrong try ended the access the right one had just been given.
+
 To see the other order live (the locker first), stop the locking transaction right after its lock from psql:
 `begin; lock table <the table it writes next> in exclusive mode; select pg_sleep(3); commit;`. `EXCLUSIVE` lets its
 plain selects pass and blocks its first write, so its row lock is held while the other side tries.
@@ -538,6 +579,26 @@ ahead), with a message at the field. Where stored rows may predate the bound, ca
 
 ### 6.1 Texts outside a request have no translator — and plurals follow CLDR
 
+**Since laravel-rust-localization 0.9 the framework translates** (`laravel::lang`, laravel-rust 0.5), and the package
+only decides into which language. `Scope`, `Translator`, `trans` and `current_locale` are gone. Where this skill still
+shows them, the rule holds and the call is another:
+
+| Up to 0.8 | From 0.9 |
+|---|---|
+| `trans("app.title")`, `trans_with(..)` | `lang::get!("app.title")`, `lang::get!("app.hello", name = name)` |
+| `trans_choice("app.roles", n, ())` | `lang::choice!(n, "app.roles", "app.roles", count = number(n))` |
+| `scope.with_locale(locale).run(next.run(request))` | `switch_to_locale_of(&user).await?`, then `next.run(request)` |
+| `current_locale()`, `Scope::current()` | `laravel_rust_localization::locale()`, or `lang::locale()` |
+| an own scope in a job or command | nothing: `lang::get!` works there; for a recipient `in_locale_of(&user, ..)` |
+
+`laravel::task::spawn` keeps the language, and a job runs in the one it was dispatched in. Two traps remain:
+- **A fresh context has no language.** The framework's context holds it. A package that runs work in a
+  context of its own (for a tenant's database, so that memoized flags don't leak) loses it, and the texts come in
+  `APP_LOCALE`: a German page showed English module names. Hand it on: read the locale before, set it on the fresh
+  context. Test with a request in a language other than `APP_LOCALE`; without the hand-over the test is red.
+- **One request has one language.** Tasks started with `spawn` that each call `in_locale_of` mix their languages up.
+  Use `join!`, or one job per recipient.
+
 Localization comes from our crate `laravel-rust-localization` (started as a copy of `laravel-localization` 0.1.0,
 MIT). `laravel_rust_localization::Scope` is task-local and set only by the `DetectLocale` middleware. Console, jobs,
 scheduler and MCP get `Scope::current() == None`, and `trans()` returns the key (it can't reach the translator
@@ -652,6 +713,24 @@ languages, never `starts_with("de")`, which ignores `q=0` and takes `dexter` for
 response, so decide it in the handler (§6.1). The answer stays the same, and as fast, for a known and an unknown
 address: measure both. Tests: an account without a language gets the sign-in link in the browser's language and the
 reset link in the installation's.
+
+### 6.2a A package's `lang/` holds for the whole app: name fields by label, never bare
+
+**Symptom:** a package adds `"name": "Kürzel"` to its `lang/de.json` to translate the field in its own error message,
+and the app's forms, which have a `name` too, now say "Kürzel". **Cause:** texts registered with `app.translations(..)`
+are one table for the whole application, and the framework looks a field up by its name in words (`name`, `last name`).
+**Rule:** a package gives each field a label of its own and translates that:
+
+```rust
+#[validate(required, max_length(63), label = "tenant slug")]
+slug: String,
+```
+```json
+{ "tenant slug": "Kürzel" }
+```
+
+**Test:** go through the package's required fields, demand a label and its translation for each, and send an empty form
+in every language. Counter-proof: take one label out. (laravel-rust 0.5, laravel-rust-multi-tenant 0.6.)
 
 ### 6.3 A library "timeout" is rarely a total timeout
 
@@ -829,6 +908,8 @@ missing) and stop in each of these states. Checked on laravel-rust 0.4.0.
     `/proc/<pid>/maps` are 8 MiB plus a 4 KiB guard. `[env]` doesn't override a variable that is already set (no
     `force = true`), so `RUST_MIN_STACK=2097152 cargo test …` is the counter-proof without touching the file: the same
     tests overflow again.
+  - **On laravel-rust 0.5 the workaround can go**, after a run with the default stack: the starter's tests pass with
+    2 MiB. The margin in debug builds is small (nothing overflowed at 1920 KiB, four test programs did at 1792).
   - **Measure whether it is the framework before reshaping anything.** Prefer the framework fix to reshaping packages.
     Start with a plain app from the official starter and measure the same path (entering a scheduled task, a handler
     with session, auth and Inertia, a query in a transaction); then add your own parts one at a time and measure again.
@@ -879,7 +960,8 @@ missing) and stop in each of these states. Checked on laravel-rust 0.4.0.
 
 ### 8.1 Console commands (checked on laravel-rust 0.2.0 and 0.3.0, building a "create the first admin" command)
 
-- **A command speaks the installation's language only inside a scope.** Without it `trans()` prints keys (§6.1).
+- **A command speaks the installation's language only inside a scope** (up to localization 0.8; from 0.9 on
+  `lang::get!` needs none, §6.1). Without it `trans()` prints keys.
   Wrap the body once in a helper that runs it in `Scope::new(translator.clone(), translator.default_locale().clone())`
   (translator from `laravel::resolve::<Translator>()`), and test the command once per language with an app built
   `.with_envs([("APP_LOCALE", "en")])`.
@@ -1034,6 +1116,11 @@ and the loser's "remove my file, someone else was first" removes the winner's.
       action's lock, never on a value the handler or a memo read earlier.
 - [ ] MySQL/MariaDB: no plain read before the lock that a later "difference" depends on; deletes carry their
       condition; a `FOR SHARE` check reads a column outside every index.
+- [ ] MySQL/MariaDB: every path locks a table's rows by primary key, never one over an index and one by key; what is
+      left is run again, and the function's docs say that `at_dispatch` listeners run per attempt.
+- [ ] Counters, log entries and writes whose row count decides something stand in a transaction (0.5 repeats a single
+      statement after a lost connection).
+- [ ] A package translates field names by `label`, never by a bare name; work in a fresh context gets the language.
 - [ ] A get-or-create that may run inside someone else's transaction (an MCP tool) locks one fixed, always present
       row first, before the app's callbacks; proven with parallel openings of different keys on MySQL/MariaDB and a
       test app whose permission check reads the database.
@@ -1066,7 +1153,7 @@ and the loser's "remove my file, someone else was first" removes the winner's.
 - [ ] A delayed job rounds its wait up and releases itself when it runs before its moment (§6.6).
 - [ ] An outside service that keeps running: one job compares wanted with listed, again after starting; every open
       state has an end without a webhook; stopping waits for no other step; a lost answer keeps its row (§6.7).
-- [ ] Since 0.4, until the framework fix: `RUST_MIN_STACK` in `.cargo/config.toml` `[env]` with a comment saying
+- [ ] On 0.4 (0.5 runs without it): `RUST_MIN_STACK` in `.cargo/config.toml` `[env]` with a comment saying
       when it goes; stack depth measured against a plain starter app before a package is reshaped (§8).
 - [ ] Work of your own under the scheduler (listener, scheduled callback, scheduled command) runs in a task of its
       own that makes and boxes the future itself (§8, good practice since 0.4).
