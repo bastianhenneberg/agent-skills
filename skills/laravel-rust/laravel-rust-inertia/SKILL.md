@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-inertia
-description: Inertia v3 + React + Tailwind 4 + shadcn traps in Laravel for Rust apps that the starter's inertia-frontend skill doesn't cover — toasts via flash, success vs navigate, props shadowing shared props, shared props skipped for JSON and a root view that copes, prefetch and server side effects, props in browser history and encrypted history over plain HTTP, a proxy's 502 shown as a dialog, messages missed before the first channel subscription, an offline copy kept by a service worker, useForm defaults and unsent checkboxes, 409 redirects, records deleted while open, date fields, focus and focus rings, lazily loaded parts that fail, shadcn and Tailwind setup, vite-plus, and page-prop TypeScript generated with ts-rs. Use when building or reviewing pages, forms, toasts, shared props, layouts, lazy parts and error boundaries, service workers, typed page props, or the frontend build.
+description: Inertia v3 + React + Tailwind 4 + shadcn traps in Laravel for Rust apps that the starter's inertia-frontend skill doesn't cover — toasts via flash, success vs navigate, props shadowing shared props, shared props skipped for JSON and a root view that copes, prefetch and server side effects, props in browser history and encrypted history over plain HTTP, a proxy's 502 shown as a dialog, settings that jump back after Back, prefetched pages after a change, messages missed before a channel subscription, lists in hidden panels, text keys the type check knows, an offline copy kept by a service worker, useForm defaults and unsent checkboxes, 409 redirects, records deleted while open, date fields, focus and focus rings, lazily loaded parts that fail, shadcn and Tailwind setup, vite-plus, and page-prop TypeScript generated with ts-rs. Use when building or reviewing pages, forms, toasts, shared props, layouts, lazy parts and error boundaries, service workers, typed page props, or the frontend build.
 ---
 
 # Laravel Rust: Inertia frontend traps
@@ -108,6 +108,36 @@ router.on('navigate', (event) => apply(event.detail.page.props));
 router.on('success', (event) => apply(event.detail.page.props));
 ```
 
+**A setting read this way jumps back after "Back".** Symptom: someone saves dark mode and goes back; the page is right
+until a part of it reloads or its address changes, then it is light again. Cause: the history brings a page back with
+the props it had then, and a partial reload (`router.reload({ only })`, `usePoll`) or `router.push` carries those on.
+Rule: `lang` and `dir` follow the page on screen, whose text is in its language. Settings of the user (appearance,
+theme) come only from an answer that brought the whole page:
+
+```ts
+// shown: the page on screen; newest: the props the settings are read from
+const partialVisits = new Map<string, string | undefined>();
+router.on('start', ({ detail: { visit } }) => {
+    if ([visit.only, visit.except, visit.reset].some((props) => props.length > 0)) {
+        partialVisits.set(visit.id, shown?.component);
+    }
+});
+router.on('success', ({ detail: { page, visitId } }) => {
+    if (partialVisits.get(visitId) !== page.component) newest = page.props;
+    show(page);
+});
+router.on('finish', ({ detail: { visit } }) => partialVisits.delete(visit.id));
+```
+- `navigate` brings nothing new, except on the first page.
+- A partial visit can be answered with a whole page, such as the sign-in page once the session has ended. That is why
+  the component on screen at its start is kept and compared.
+- Don't tell a new answer by its objects (`props.auth !== shown.auth`): Inertia keeps the old object when the value is
+  the same.
+
+**Test:** dispatch `inertia:start` and `inertia:success` with `only` set and with it empty; only the second changes the
+appearance. In the browser: save dark, go back, search in the list. Counter-proof: take the setting from every `success`
+(laravel-rust 0.5, Inertia 3.11 and 3.12).
+
 ### 2.2 A page prop with a shared prop's name shadows it — also in the root view
 
 A page's own `theme` (object) replaced the shared `theme` (string); the root view read `page.props.theme` and rendered
@@ -143,6 +173,28 @@ without its frame. (laravel-rust 0.4.0.)
 server-side (`request.prefetch()`) only fixes the false hit on hover. Links whose visit the server must register get
 no `prefetch`; keep the `request.prefetch()` guard as well. Prove hover and click separately in the browser.
 
+### 2.3a After a change every prefetched page is old
+
+**Symptom:** saving "dark" switches the page at once, but a click in the menu shows the next page light until a reload.
+Only when the pointer was on the link before; without that all looks right.
+**Cause:** `<Link prefetch>` keeps the page for 30 s with its shared props. After a `POST` or `PUT` Inertia forgets only
+the current address and the visit's `invalidateCacheTags`.
+**Rule:** forget them all after every visit that isn't a `GET`:
+
+```ts
+router.on('finish', ({ detail: { visit } }) => {
+    if (visit.method !== 'get') router.flushAll();
+});
+```
+- An interrupted visit counts too: the server may have made the change before the click that interrupted it. So don't
+  ask for `visit.completed`.
+- Do it in this one place. `flushAll()` also drops prefetches still under way; called on the click of "Sign out", it
+  misses the one that starts after the click.
+
+With this and §5's layouts, signing out took 74 ms instead of 394.
+**Test:** dispatch `inertia:finish` with `post`, with an interrupted `post` and with `get`; only the first two flush. In
+the browser: point at the link, save, click. Counter-proof: without the listener the old page comes (Inertia 3.12).
+
 ### 2.4 Props stay in browser history
 
 Inertia stores every page with its props in `history.state`; "Back" shows them without asking the server, also after
@@ -161,6 +213,18 @@ when a visit hangs despite a `200`, read the console before suspecting login, co
 all of the app's `lang/`, by whole key (`translations['app.title']`, no longer `translations.app.title`). Keep what only
 the server says in a folder of its own (`laravel-rust-security` §2.2a), and look a text up by
 `translations[key] ?? key`.
+
+**The English text is the key, and the type check knows them all.** `t('Theme saved.')` needs no English file; German
+stands in `lang/de.json` under that text, and `lang/en.json` holds only what English words differently, such as a
+field's name (`email` → "email address").
+Take the key's type from the German file, and a misspelled or untranslated text fails `types:check`:
+
+```ts
+import type texts from '../../../lang/de.json';
+type Key = keyof typeof texts;
+```
+Texts registered with `app.translations(..)` never reach the pages. Pass one that depends on the build as a prop.
+Counter-proof: a typo in one `t('…')` turns `types:check` red (localization 0.9).
 
 ### 2.5 `props! { x }` shorthand only borrows
 
@@ -283,11 +347,22 @@ with the app's server really stopped:
 **Symptom:** a message sent while someone opens the page is stored, but missing from the open page until a reload.
 **Cause:** the server rendered the page before the message was saved, and the browser subscribed to the channel after it
 was broadcast. A channel keeps nothing for later listeners.
-**Rule:** once subscribed, ask for what is newer than the newest item shown, the first time as well as after a
-reconnect, and drop what is there already by its id.
-**Test:** delay the subscription, send in between, and expect the message. Seen in a browser with laravel-rust 0.5: the
-message was missing from the props the server rendered, never arrived on the open page, and was there after a reload. To
-reproduce it, send and open the page at the same moment, several times (1 of 7 tries).
+**Rule:** catch up whenever the channel is subscribed, the first time and after every reconnect, and drop what is there
+already by its id.
+- Listen to the channel's `pusher:subscription_succeeded`, not to the connection's status: that says `connected` before
+  the channel is subscribed again. If the channel is subscribed already when the page mounts, catch up at once.
+- **Ask from the last item that came without a gap, not from the newest one shown.** The reader's own message arrives
+  as the answer to their request while the socket is down; starting after it skips what others sent just before. Keep a
+  mark (`completeUpTo`) that only the server's list and the subscribed channel move forward.
+- An offline copy (§2.12) stores that mark too, not only its rows.
+- A list that follows its newest entry must also follow when older ones slip in before it. An effect that depends only
+  on the last id doesn't run then; let it depend on the mark as well.
+
+**Test:** hold the subscription, send in between, and expect the message once, without a reload. Then cut the socket,
+let someone else send, send one yourself, and reconnect: both are there, in order. Counter-proof: catch up from the
+newest shown, and the other's message stays missing. Check the scroll position in a browser, happy-dom has no layout.
+Without any catching up the message was missing from the server's props, never arrived, and was there after a reload; to
+see it, send and open the page at the same moment, several times (1 of 7 tries). (laravel-rust 0.5.)
 
 ## 3. Forms
 
@@ -393,6 +468,22 @@ tie-breaker.
   `@license` comments when minifying.
 - Keep pages small: heavy widgets (`input-otp`, croppers, calendars) in their own lazily loaded chunk; report bundle
   sizes from `npm run build` for each changed page — also for shared chunks (`filters-*.js`) every table page loads.
+- **No `lazy()` with `<Suspense>` around a whole page.** A layout that loads its part this way (the packages' table
+  around every package page and the sign-in page) shows an empty fallback while the chunk is missing, and React 19
+  reveals the content no sooner than 300 ms after that, even when the chunk took 10. Signing out took about 480 ms
+  instead of 180, though `inertia:navigate` had come 300 ms earlier. Load the layout together with the page and keep
+  `lazy()` for parts inside one:
+
+  ```tsx
+  resolve: async (name) => {
+      const [page, frame] = await Promise.all([pages[name](), layoutsOf(name)]);
+      layouts.set(name, frame);
+      return page.default;
+  },
+  layout: (name) => layouts.get(name),
+  ```
+  Test: render the layout from `layoutsOf` with a child and expect the child at once, without `await`; with `lazy()` it
+  is missing.
 - **`vite-plus` and the `vite` alias move together.** The starter pins `vite-plus` exactly and points `vite` (in
   `dependencies` and `overrides`) at `npm:@voidzero-dev/vite-plus-core@<version>`. Raising only `vite-plus`, as a
   grouped bot update does, stops `vp build` with "Expected @voidzero-dev/vite-plus-core@8.4.0, but found
@@ -493,6 +584,16 @@ Firefox gives the grid row of an `<audio controls>` 150 px, and `self-start` shr
 block element of its own (`<div><audio controls …/></div>`). In the browser check measure the height of the **row** (40
 px instead of 150), not of the player, and do it in Firefox.
 
+### 6.7 A list in a hidden panel has no height
+
+**Symptom:** a chat panel opened later stands at its oldest message. **Cause:** the list was mounted while the panel was
+hidden. Its height is 0, so setting `scrollTop` on mount or for a new message does nothing.
+**Rule:** scroll again when the list is shown, with a `ResizeObserver`, unless the reader had scrolled up. Ignore scroll
+events while `clientHeight` is 0: one still pending when the panel closes arrives with all three values at 0, and
+`scrollHeight - scrollTop - clientHeight < 200` then says the reader is at the end.
+**Test:** in a browser, open the panel late, not right after the page has loaded; then scroll up, close and open it: it
+stays where it was. Counter-proofs: without the observer, and without the check of the height.
+
 ## 7. Page-prop types generated from Rust (ts-rs)
 
 Checked with **ts-rs 12.0.1** (feature `serde-compat`), laravel-rust 0.3.0 and laravel-rust-wayfinder 0.3.5. Applies to any generator built on ts-rs,
@@ -589,8 +690,13 @@ before and after with `jq -S 'del(.version)'`.
 - [ ] No `inertia::flash` before Inertia's middleware; raw flash key only as a documented deviation with one helper.
 - [ ] A record deleted meanwhile leads Inertia requests back to its list with a toast; plain GET stays 404.
 - [ ] A page that can end while open redirects its readers (partial reload too), and leaves only once.
-- [ ] A page fed by a channel catches up after the first subscription too.
-- [ ] DOM state from props updates on `navigate` **and** `success`.
+- [ ] A page fed by a channel catches up on every `subscription_succeeded`, from the last item without a gap.
+- [ ] DOM state from props updates on `navigate` **and** `success`; the user's settings only from an answer with the
+      whole page, checked after "Back".
+- [ ] Prefetched pages forgotten after every non-GET visit, interrupted ones included, in one place.
+- [ ] No `lazy()` with `<Suspense>` around a whole page; layouts load with the page.
+- [ ] Lists in panels that open later stand at the right place, checked in a browser.
+- [ ] Text keys typed from `lang/de.json`; a typo fails `types:check`.
 - [ ] No page prop shadows a shared prop the root view reads.
 - [ ] Shared props skipped for `wants_json()`; the root view reads no shared prop unguarded; both ways tested.
 - [ ] No `prefetch` on links whose visit has a server side effect.

@@ -599,6 +599,27 @@ shows them, the rule holds and the call is another:
 - **One request has one language.** Tasks started with `spawn` that each call `in_locale_of` mix their languages up.
   Use `join!`, or one job per recipient.
 
+**A text named in one place and shown in another gets a type of its own.** Menu entries, toasts and module titles are
+declared in Rust and translated later, on the page or in the request. As `&'static str` any string fits, and only a
+test that reads the source with a regex finds a text without a translation. Let a macro be the only way to make one:
+
+```rust
+pub struct Text(&'static str);
+
+macro_rules! text {
+    ($english:literal) => {{
+        const TEXT: $crate::text::Text = $crate::text::Text::spelled($english);
+        TEXT
+    }};
+}
+
+NavItem::new(text!("Users"), route!(users::index)?, NavIcon::Users)
+```
+`spelled` is a `const fn` that asserts the text is no key such as `app.profile.title`. Name the constant: `cargo check`
+doesn't evaluate a `const { … }` block, so the mistake would only show in the build. The translation test then collects
+every `text!("…")` and asks for its German. Counter-proof: a plain `"Users"` and `text!("app.profile.title")` must
+both fail `cargo check`; a text missing from `lang/de.json` turns the test red (laravel-rust 0.5).
+
 Localization comes from our crate `laravel-rust-localization` (started as a copy of `laravel-localization` 0.1.0,
 MIT). `laravel_rust_localization::Scope` is task-local and set only by the `DetectLocale` middleware. Console, jobs,
 scheduler and MCP get `Scope::current() == None`, and `trans()` returns the key (it can't reach the translator
@@ -851,6 +872,32 @@ missing) and stop in each of these states. Checked on laravel-rust 0.4.0.
   also passes a `Reach`, `Granting` or `Through(&token)`, so a token can be held to less), and check it in
   addition everywhere the decision falls: issuing, offering and every request. Test with a holder whose default allows
   everything: a token carrying the closed ability still reaches nothing, and counter-check each place.
+- **Say what something is with an enum, not with two `Option`s.** Symptom: `request.token()` and `request.agent()` both
+  return an `Option`, exactly one of them is `Some`, and every caller writes an arm for "neither" that ends in a runtime
+  error nobody can reach. Rule: one method that returns what there is:
+
+  ```rust
+  pub enum CalledBy<'a> {
+      Token(&'a ApiToken),
+      Agent(&'a Agent),
+  }
+
+  // in the app
+  match request.called_by() {
+      CalledBy::Token(token) => token.can(Area::Admin.ability()),
+      CalledBy::Agent(_) => false,
+  }
+  ```
+  - Leave out `#[non_exhaustive]` when a new case must make every app decide, as with who may come in: without a
+    wildcard arm the compiler asks each `match`. The doc comment says that this is on purpose, and a new variant is a
+    breaking release.
+  - Give it no method that answers "no" for one of its cases, whatever that case may do. `can()` on an agent looks like
+    a check of its rights and is none.
+  - Counter-proof: add a variant in a copy; every `match` that decides must stop compiling (mcp-access 0.14).
+- **Two packages that keep the same value agree on its length.** Symptom: a write fails with "value too long", only for
+  long names and not on SQLite. Cause: one package cuts the text at 256 characters, the other keeps it in a `string()`
+  column of 255. Give the column the `length(n)` the text is cut to, and test on every database with `n + 1`
+  characters outside ASCII; SQLite doesn't enforce the length and proves nothing.
 - A package that needs the app's user type stores a generic fn pointer (`actor::<U>` loading
   `request.user::<U>()`) from a builder like `keep_for_self::<U>()`, so its routes and handlers stay non-generic.
 - **An error's headers exist only after the response boundary.** `laravel::Error::into_response()` returns an empty
@@ -1112,6 +1159,8 @@ and the loser's "remove my file, someone else was first" removes the winner's.
       a refusing migration names a way out, and a test follows that way on the old schema.
       A guard before dropping copied data checks the copy migration ran, not that each old row has a copy.
 - [ ] No access decision rests on another trait's allowing default; a required method with an exhaustive `match`.
+- [ ] What something is comes as an enum, not as two `Option`s; exhaustive where a new case needs a decision (§7).
+- [ ] Texts declared in Rust and shown elsewhere have a type only `text!("…")` makes (§6.1).
 - [ ] Rules across rows ("the last …") lock those rows `FOR UPDATE` in a fixed order before counting; a test records
       the lock with `db::listen` and goes red without it.
 - [ ] A lock whose filter lives in another table (`has`, `doesnt_have_where`) is followed by a fresh read of those

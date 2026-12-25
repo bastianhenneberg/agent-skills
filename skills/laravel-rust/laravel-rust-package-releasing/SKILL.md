@@ -155,6 +155,8 @@ laravel-rust-wayfinder, laravel-rust-api-tokens and the packages after them (lar
   crate graph" and builds the old version. Run `cargo update -p <crate>` and check `cargo tree -i <crate>` shows the
   path before taking any result as evidence for the new version. Code that only builds
   against an unpublished package never goes into a tree others build from.
+  With several clones side by side, keep the patch out of the repositories: `[patch.crates-io]` in `.cargo/config.toml`
+  of the folder above them. Take the file away before you pack or hash a crate (Typical mistakes).
 - **A patch that adds or changes a migration:** prove it on a real app, not only in the package's tests. Build the
   app twice (its Cargo.lock from crates.io = old, `[patch.crates-io]` on the release commit = new, `cargo update -p`
   each; check the binaries differ, e.g. `grep -c -a '<new SQL>'`) with every driver the framework offers. Per driver:
@@ -432,12 +434,18 @@ found before the publish). Check it the way a packager would: unpack the `.crate
    the app's full test run, its UI commands (`<pkg>:ui`, `wayfinder:generate`) and a look at the changed pages. In
    one round this probe found what the package's review and its builder had both missed: a retried transaction that
    saved a setting without its log entry. A hash changed after the probe needs the probe again.
+   **Commit messages of a public repository are English**, titles included; check `git log --format=%B <tag>..` before
+   the review. To reword afterwards: `git rebase --exec` with a script that runs `git commit --amend -F <new message>`
+   for each commit; `git diff <old HEAD> HEAD` must be empty. The hashes are new, so the full run and the review's
+   sha256 are too.
 2. `cargo package --locked` and `cargo publish --dry-run` (with the driver feature); read the file list. Check every
    keyword by hand for at most 20 characters: the dry run doesn't, and crates.io refuses the publish.
 3. Publish in dependency order (a package before the packages that depend on it); the registry token is set only for
    that one command, never written to a file, a log or the shell history. An agent doesn't read the token itself: a
    small script fetches it from the secret store and hands it to `cargo publish` as `CARGO_REGISTRY_TOKEN`, so it
    appears in no transcript. A failed publish stops the release; report it, don't retry with changes.
+   A round goes out in waves: the core first, then what depends on it, each with its lock commit on the published core,
+   then what depends on those.
    **A package that depends on another one of the same round** gets its lockfile anew after that one is published.
    Symptom: `cargo package --locked` at the release commit fails with `failed to select a version for the
    requirement laravel-rust-<sibling> = "^X.Y.Z"`, and `Cargo.lock` lists the sibling **without `source` and
@@ -466,8 +474,15 @@ found before the publish). Check it the way a packager would: unpack the `.crate
 4. Tag `vX.Y.Z` and push the tag only after `cargo publish` succeeded: a tag pushed first stays on a version that
    was never released when the publish fails.
 5. Check the crates.io page (README, metadata, links) and that docs.rs built the version.
+   To see whether a published crate is what a clone holds, compare contents: unpack the `.crate` and `cmp` each file
+   with the clone's, `Cargo.toml.orig` with its `Cargo.toml`. A commit hash or `diff -rq` over both folders reports
+   differences that are none (the normalized `Cargo.toml`, files `include` leaves out). Read the diff of `Cargo.lock`
+   too: an edge that is gone shows a dropped dependency.
 6. The app switches `path`/`[patch.crates-io]` to the version, runs `laravel <pkg>:ui`, and drops the copy in
    `packages/`.
+   `<pkg>:ui` belongs to **every** raise of a package with pages, a patch too: each file's header names the version.
+   Without it the app's `assert_ui_current` test fails with "the pages … aren't the ones of version x.y.z", which looks
+   like a fault in the code. Run it for each package raised, then `wayfinder:generate`, and commit both with the lock.
 
 A release on crates.io is final; a mistake is fixed by a new version and, when it is harmful, a yank.
 
@@ -552,8 +567,12 @@ Everything else (layout, lints, README outline, CHANGELOG, semver, reviews) is a
   as required in a patch → an app whose own tests or pages build that type fails `types:check` after `<pkg>:ui`;
   `cargo semver-checks` doesn't see TypeScript. In a patch a new prop is optional (`every_area?: boolean`) and the page
   treats a missing one as before; check the app's `types:check` after `<pkg>:ui` before releasing.
-- Trusting `cargo semver-checks` for a changed type of a `pub` field (`Option<bool>` → an enum) → it has no lint for
-  that and reports "no semver update required"; such a change is breaking all the same (new minor in 0.x).
+- An optional dependency left behind by a rebuild (a feature used to need it, now a dependency always there brings it)
+  → nothing fails. `cargo shear --deny-warnings` names it (`misplaced_optional_dependency`); run it after every change
+  of the features, not only in CI.
+- Trusting `cargo semver-checks` for a changed type of a `pub` field (`Option<bool>` → an enum), a parameter or a return
+  value (`&T` → `Option<&T>`) → it has no lint for that and reports "no semver update required"; such a change is
+  breaking all the same (new minor in 0.x).
 - Teaching an existing derive to accept a type it refused (a `Timestamp` field described as `string`) by rewriting
   the field's type by name → a type of the app's own by that name that worked before breaks. Autoref/autoderef
   specialization (pick the old path when the type has the trait, the new one otherwise) closes that hole but opens
@@ -637,6 +656,8 @@ Everything else (layout, lints, README outline, CHANGELOG, semver, reviews) is a
 - [ ] Before the publish: the starter (or the target app) built and tested against the exact release hashes.
 - [ ] Packages with pages: tested in the app together with the versions they are released with (shared props included).
 - [ ] The reviewer's own sha256 of the final commit equals the builder's; since the reviewed commit only `Cargo.lock`.
+- [ ] Commit messages since the last tag in English; after rewording, the diff to the old HEAD is empty.
+- [ ] The app ran `<pkg>:ui` for every raised package with pages, patches included.
 - [ ] No dead `pub` item; framework workarounds in one place, each with the condition to remove it.
 - [ ] Crate name free on crates.io (checked before naming the repository and before the first publish), and not the bare name of a framework part.
 - [ ] CHANGELOG entry for the version; crate and tag versions equal; tag pushed after the publish.

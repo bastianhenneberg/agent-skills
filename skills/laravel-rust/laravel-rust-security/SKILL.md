@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-security
-description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, lockout, credential stuffing), second-factor and recovery-code storage, one check per path (side paths, field listeners, security stamps, ending sessions and remembered browsers, one lock order, the log in the change's transaction, listeners that must not decide whether a guess counts), untrusted request data (host/IP fallbacks, values that follow the host, on-demand certificate gates, derived database connections, DNS answers), tenant and provisioning database roles, child process environments and restoring a dump as the app's role, routes hidden like an unknown path, secrets in logs, `Debug` and error texts, translations every guest can read, constant-time comparison, code a package generates, admin/MCP tools that change accounts, look-alike names, uploads, downloads of personal data, security headers and a strict nonce CSP, passkeys, Reverb channels. Use when building or reviewing sign-in, registration, reset, 2FA, rate limits, access gates, API tokens and OAuth grants, account-changing admin or MCP tools, tenant provisioning, response headers/CSP, real-time channels, or anything that logs request or mail data.
+description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, lockout, credential stuffing), second-factor and recovery-code storage, one check per path (side paths, field listeners, security stamps, ending sessions and remembered browsers, one lock order, the log in the change's transaction, listeners that must not decide whether a guess counts), untrusted request data (host/IP fallbacks, values that follow the host, on-demand certificate gates, derived database connections, DNS answers), tenant and provisioning database roles, child process environments and restoring a dump as the app's role, routes hidden like an unknown path, secrets in logs, `Debug` and error texts, translations every guest can read, constant-time comparison, code a package generates, admin/MCP tools that change accounts, agents that call without a token, MCP endpoints for signed callers, look-alike names, uploads, downloads of personal data, security headers and a strict nonce CSP, passkeys, Reverb channels. Use when building or reviewing sign-in, registration, reset, 2FA, rate limits, access gates, API tokens and OAuth grants, account-changing admin or MCP tools, tenant provisioning, response headers/CSP, real-time channels, or anything that logs request or mail data.
 ---
 
 # Laravel Rust: security traps
@@ -1060,6 +1060,41 @@ and is hidden from every token. Find them in the history (old subjects, the log'
 rename migrations), not only in today's models, and probe with a token that reaches only the audit log: it should
 read entries about people and nothing else (laravel-rust-audit 0.10.1).
 
+**`current_token()` is `None` for a caller without a token**, in the browser and for an agent that comes in another way
+(§7.6a). `None` alone therefore never means "the person in the browser, everything allowed".
+
+### 7.6a A second way in without a token must not get the holder's full rights
+
+**Symptom:** MCP lets in agents that sign their requests and bring no token. A tool narrowed for tokens gives them more
+than any token has: a super admin's agent acts with super-admin powers, or reads the whole audit log.
+**Cause:** the narrowing hangs on the token. `current_token().is_none_or(|token| token.can(..))` and "no token, so it is
+the browser" were right as long as there was only one other way in.
+**Rule:** whoever comes without a token reaches only what was opened for that way. Nobody ticked an area for an agent,
+so give it at most the areas a new token has preselected, and never those for super admins, the MCP administration, the
+audit log or the tenants:
+
+```rust
+async fn may_reach(&self, area: Area, reach: Reach<'_>) -> laravel::Result<bool> {
+    if matches!(reach, Reach::Agent(_)) && !area.ability().is_preselected() {
+        return Ok(false);
+    }
+    // … as for a token
+}
+
+// a power on top of an area: only a token that carries it
+let as_super_admin = actor.is_super_admin()
+    && request.token().is_some_and(|token| token.can(Area::SuperAdmin.ability()));
+```
+- Search for `is_none_or`, `map_or(true, ..)` and `let Some(token) = .. else` beside every token check.
+- A tool for what belongs to the token's person (sign-in, devices, password) answers an agent as if it weren't there. A
+  tool that reads across records asks the app, and the default is no.
+
+**Test:** through a real entrance, not with a hand-made request object. The app that opens none gets one for its tests,
+under `#[cfg(feature = "testing")]`. Call every tool as a super admin's agent, and once with a token that has the area,
+so that "refused" means something. Counter-proof: `is_some_and` turned into `is_none_or`, and the area check taken out;
+each must go red. The test entrance believes whatever account a request names, so prove that it doesn't ship: search
+the release binary for its path and header, and find both in the test binary with the same command (mcp-access 0.14).
+
 ### 7.7 Answers to a change can show the record to someone who may not read it
 
 **Symptom:** abilities are separate (view, create, update, delete, merge), and an account without view still reads any
@@ -1135,6 +1170,36 @@ whose mail queue is broken: the count rises, the hundredth try locks, the mail g
 and form answer for an unknown address, a wrong password and the right one of a locked account. Assert the stored state
 **before** the answer, or the test stops at the `500` and never shows whether the count was lost. Counter-proof: the old
 order; every case must go red (laravel-rust-authentication 0.19, red 16 of 16 on four databases).
+
+### 7.9 An MCP endpoint for callers that sign their requests
+
+For callers that prove themselves by a signature instead of a token. `McpEntrance` of laravel-rust-mcp-access 0.14 keeps
+these rules; an endpoint of your own needs all of them.
+
+- **Check the signature over the raw bytes before anything interprets the body.** The `Content-Type` isn't signed.
+  Symptom: a correctly signed request with `multipart/form-data` as its type got `403`, because the framework had read
+  the body into fields first. Nothing about the body (no JSON, a batch, an unknown version) is answered before the
+  caller is known.
+- **An unknown caller gets `403` and nothing else**, with `id: null`, also when the check itself fails, panics or takes
+  too long. A `401` makes an MCP client start signing in with OAuth, which such a caller can't.
+- **A known caller never gets `401`, `429` or `5xx`:** the client would give the connection up. Limit, time limit and
+  panic answer `200`, for a tool call as its error (`isError`), otherwise as a JSON-RPC error (`-32000`); a
+  refusal by the limit names the seconds to wait (`retryAfter`). The same holds for an error of the app's own hooks
+  after the check: a `401` or `429` from `may_reach` is reported, not passed on.
+- **The limit's key holds the holder**, `mcp:<entrance>:<holder>:session:<session>`, and only a session the signature
+  covers. `Mcp-Session-Id` is the client's choice: with a new one per request the limit never fills up, and without the
+  holder two people with the same session name share one limit.
+- **Read the body inside the time limit.** A client that announces a body and never sends it otherwise runs into the
+  framework's own `Timeout` and gets its `503`. Give the route a `Timeout` a few seconds longer than yours; the one
+  nearest to the route counts.
+- A change committed just before the limit is saved although the client reads "try again": make writing tools safe to
+  repeat.
+
+What the framework refuses before the route runs keeps its status (`405`, `413`, and `400` or `408` for a form it reads
+for `_method`), so don't promise `403` for those.
+**Test:** each case with a signed and an unsigned request, status and body; the body sent as JSON, form, multipart and
+`text/plain`; one that never ends; two holders with the same session name; a new `Mcp-Session-Id` per request.
+Counter-proofs: the check after the body, the holder out of the key, a panic as `500` (laravel-rust 0.5).
 
 ## 8. Uploads
 
@@ -1460,6 +1525,10 @@ the member the session names.
 - [ ] Powers a token narrows also apply in package hooks that receive only the account (viewer/policy traits): they
       ask `current_token()`; the audit's `hidden_through`/`hidden_kinds_through` answer from the token; probed with
       the narrowed token of a privileged account.
+- [ ] A caller without a token (agent) reaches only what was opened for that way; no `is_none_or` on a token; tested
+      through an entrance that exists only with `testing` and is proven missing from the release binary (§7.6a).
+- [ ] An MCP endpoint for signed callers: signature over the raw body first, unknown callers only `403`, known ones
+      never `401`/`429`/`5xx`, the limit per holder and signed session (§7.9).
 - [ ] A refusal shown outside HTTP carries the status-setting error's message only, no causes or context;
       `writeOnly`/secret arguments masked at every depth of the schema.
 - [ ] Records from a DNS answer (or another resolver) checked by name against the asked one; tested with a mixed

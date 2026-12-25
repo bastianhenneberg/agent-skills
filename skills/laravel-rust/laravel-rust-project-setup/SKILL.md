@@ -232,6 +232,11 @@ and origin kept, unused parts left out) than waited for.
     entries show the raw English key in every language.
   - Prove it on a database migrated with the old version, with look-alike data next to the leftovers (`notes.manager`,
     `notes:read`, `*`, nested JSON keys) that must stay.
+- **Commands that only write files run with the default features and `APP_ENV=testing`.** With `--all-features` the
+  build includes tenancy, and `wayfinder:generate` or `<package>:ui` stops at start because it refuses the `memory`
+  cache outside tests.
+- **A skill or text copied from someone else keeps their notice.** A `license: MIT` line in a vendored `SKILL.md` isn't
+  enough: put a `LICENSE` with their copyright line beside it before the repository becomes public.
 - **The starter's license comes with its code.** The scaffold's `LICENSE.md` is MIT, "Copyright (c) Laravel Holdings
   Inc.", and its pages, components and hooks stay in the app byte for byte (an app cut from it still held 161 such
   files months later). Making the app proprietary may not drop that notice: MIT requires it with every copy of a

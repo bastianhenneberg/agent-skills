@@ -130,6 +130,9 @@ The most common failure in our reviews was not a bug in code but a test that sta
   arguments (`"arguments": null` → "invalid type: null"). A probe "null arguments are refused before the tool lookup"
   that only compared the code stayed green on the old versions, where the call reached the lookup. Assert the message
   too, and pick a tool the token may call. Checked with laravel-rust-mcp-access 0.10.1 and rmcp 3.15.
+- **Two rules that both answer `403` hide each other.** "A member can't remove the only host" stayed green with the host
+  check gone, because the rule about the last host refused it too. Assert the refusal's message, or choose data that
+  only one rule refuses, and take out each rule on its own: each must turn a test of its own red.
 - **A boundary needs a case on the boundary:** "kept for 365 days" tested at ±1 minute survives `lt` → `le`. Freeze
   time and add the entry exactly at the cut-off when the edge matters. Compute the cut-off from the clock the code
   reads: `app.freeze_second()`, then `laravel::now().timestamp().plus(12.months())`. Taken from `Timestamp::now()`,
@@ -474,6 +477,26 @@ A refusal over MCP is visible text, so its test asserts the sentence in the hold
 Field errors (422) usually go through the application's translation of input errors; refusals (403, a package's
 `Refused`) go around it, and a German holder gets an English sentence. Assert the translated text for both kinds.
 (mcp-access 0.11.3.)
+
+**A tool that panics must leave an entry in the log.** Symptom: a writing MCP tool panics, its change is rolled back,
+and the entry that says somebody tried goes with it. Rule: catch the panic around the tool, inside its transaction, so
+that the transaction rolls back in order; write the entry (`failed`) in a transaction of its own; report the panic and
+keep its text from the client. The test calls a tool that writes and then panics and asserts all four:
+
+```rust
+call("notes_add_then_panic")
+    .await
+    .assert_ok()
+    .assert_reported::<ToolPanicked>()
+    .assert_json(json!({ "result": { "isError": true } }));
+assert_eq!(Note::query().count().await?, 0);
+let logged = McpAction::query().get().await?;
+assert_eq!(logged.len(), 1);
+assert_eq!(logged[0].outcome, Outcome::Failed);
+```
+Do it at every endpoint that runs tools, with a reading and a writing one: the paths differ, and taking the catch out of
+the reading path left the whole suite green until a test called such a tool at `/mcp`. Afterwards one ordinary call must
+still work (mcp-access 0.14).
 
 **A package's translations need a test app without the package's `lang/`.** `for_testing(env!("CARGO_MANIFEST_DIR"))`
 reads the `lang/` folder of its base path as the **application's** texts, and in a package that is the package's own.
@@ -1097,6 +1120,15 @@ Setup that works with the starter's Vite Plus:
   transform of a chunk with a big dependency (react-day-picker + date-fns) took longer on a cold cache — red once,
   green on every rerun, so CI's cold run is where it fails. Load the chunk once ahead in the test file:
   `beforeAll(() => import('@/components/data-table/day-picker'));` — don't raise the timeout.
+- **A test of a part loaded with `lazy()` that fails only on a busy machine** looks for the part right after the click,
+  faster than its import. Wait with `findBy…` or `waitFor`. Prove it by delaying the import by 400 ms for one run: red
+  before the fix, green after it. Run each such test alone too, since an earlier one may have loaded the part.
+- **Flush the effects before the next event.** A test that waits for a text and fires the next event at once can come
+  before React ran the effects of that render; a handler kept in a ref then still sees the old state. It passes alone
+  and fails under load. Put `await act(async () => {})` between the two. To prove the cause, delay that effect in a copy
+  (`setTimeout(() => (latest.current = on), 0)`): without the flush the test fails every time at the same line, with it
+  it passes. Starving the CPU proves nothing, it only hits the test's own time limit.
+- **A faked `ResizeObserver` must assert `observe`**, or the test stays green when nothing is observed.
 - **Calendars and date pickers:** pin the day with `vi.useFakeTimers({ toFake: ['Date'] })` (or
   `{ shouldAdvanceTime: true }` when the test also waits on debounces) plus `vi.setSystemTime(new Date(2026, 11, 5, 12))`,
   then click a day through its grid cell: `within((await screen.findAllByRole('gridcell', { name: '1' }))[0]).getByRole('button')`
@@ -1150,6 +1182,18 @@ Tests are not enough; look at the running app. What makes an E2E check count:
   a later step had deleted them. Assert first that the rows are there, and read them before the step that removes them.
 - **A window in time is hit by a state, not by a wait.** Run the worker with `queue:work --sleep 0` and trigger the next
   step when the database shows the state you need. A fixed wait hits it now and then.
+- **To test what a page misses before it listens, hold every request to `/broadcasting/auth`**, not only the first: a
+  layout may subscribe to other channels before the page does, and the test then delays the wrong one and proves
+  nothing. Check both sides: the message is missing while the requests are held, and appears once, without a reload,
+  after they go through. For a lost connection put Playwright's `routeWebSocket` between page and Reverb and close it
+  there; the server stays up.
+- **Wait until the last message is in the page before measuring where a list stands.** Broadcasts go through the queue,
+  and with one worker and several scenes they come seconds late. Log how long each took, so that a slow queue isn't
+  taken for a scroll bug.
+- **Wait until the toasts of your own setup are gone** before checking an action's toast. A setup request sent with
+  `fetch` leaves its flash in the session, the next page shows it, and the check passes on the wrong one.
+- **On a phone, look for a menu's links inside the open sheet** (`[role=dialog]`). The page behind it holds links to the
+  same address that count as visible and can't be tapped.
 - **Headless Chrome refuses the wake lock** (`NotAllowedError`), whatever the app does. Check what the app decides, the
   header and `document.featurePolicy.allowsFeature('screen-wake-lock')`, and the lock itself on a real device.
 - **WebKit without its libraries on the host:** run it in `mcr.microsoft.com/playwright:<version>-noble` with
@@ -1255,6 +1299,10 @@ No real devices or accounts: Playwright (`playwright-core` with `/usr/bin/chromi
 - [ ] No test relies on two sequences or on the next id a sequence hands out; `setval` moves a sequence forward only.
 - [ ] Test helpers assert the response before they extract from it; no `.all(..)` over a list that may be empty;
       every negative check counter-proofed with a refused credential or an empty input.
+- [ ] Of two rules with the same status each has a test that goes red without it alone.
+- [ ] A tool that panics: change undone, `failed` in the log, reported, and the next call works, at every endpoint.
+- [ ] Frontend tests flush effects before the next event and wait for `lazy()` parts.
+- [ ] Real-time checks hold every channel's sign-in and wait for the last message before measuring.
 - [ ] Messages asserted in full, in every language; boundaries tested on the boundary; "empty" or "exactly these"
       checked with `assert_exact_json`/`assert_json_count`, never `assert_json`.
 - [ ] No stale `acting_as` object (reloaded after a change through HTTP or straight in the database), no flag read

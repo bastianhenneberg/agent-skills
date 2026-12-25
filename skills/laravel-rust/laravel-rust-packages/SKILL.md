@@ -69,8 +69,9 @@ Where Laravel names things with strings and hides things at runtime (`$hidden`, 
    `#[non_exhaustive]` lists its variants as a slice.
 5. **What only the package builds is `#[non_exhaustive]`:** public enums, events, settings and structs an app reads
    but never builds, struct variants included, so a new variant or field is a patch. An app builds such a struct
-   through `new` or a builder. The one exception is a type that is closed for good (a sort `Direction` with its two
-   directions); its doc comment says so, and a review asks for that sentence.
+   through `new` or a builder. Two exceptions, each named in the type's doc comment: a type that is closed for good (a
+   sort `Direction`), and one whose new variant every app must decide on (who calls, mcp-access's `CalledBy`;
+   `laravel-rust-backend` §7).
 
 ## 1. Core without UI, UI optional — and both come with the crate
 
@@ -483,7 +484,8 @@ the monitor's viewer) and then call the same `may` the routes call. In an app wh
 such as one where a super admin holds their super powers only through a token that opens a super-admin area, the
 README's straightforward wiring gives that super admin every ability through an everyday token (found by an
 install probe on the starter kit, laravel-rust 0.3.0, contacts 0.1.0). Rule: the README says so next to the holder
-trait and shows the way, e.g. asking `laravel_rust_api_tokens::current_token()` inside `may`; a sentence that only says
+trait and shows the way, e.g. asking `laravel_rust_api_tokens::current_token()` inside `may`, where `None` also means an
+agent without a token, not only the browser (`laravel-rust-security` §7.6a); a sentence that only says
 "answer as the token lets them act" leaves the reader without the means.
 
 **A hook for what a token keeps back adds to what the person doesn't see; it never replaces it.** When a package
@@ -505,12 +507,7 @@ Learnings from laravel-rust-permissions, laravel-rust-mcp-access (first built as
 laravel-rust-devtools, laravel-rust-localization, laravel-rust-wayfinder, laravel-rust-api-tokens and the packages
 after them (laravel-rust 0.1.4 to 0.3.0):
 
-- **Private types stay private:** `Inject<T>` in a `pub` handler pulls `T` into the public API ("type is more private
-  than the item"). Resolve inside the handler with `laravel::resolve::<T>().await?` and have the provider always
-  register an instance.
-- **The app's user type without generics everywhere:** a builder like `keep_for_self::<U>()` stores a fn pointer
-  `actor::<U>` that loads `request.user::<U>()` and returns only what the package needs (id, flags). Routes and
-  handlers stay non-generic.
+- **Private types stay private**, and the app's user type comes in without generics: `laravel-rust-backend` §7.
 - **A request guard in a package** (`RequestGuard` for `Authenticate::via`): on `Ok(None)` the framework answers a
   bare 401 without `WWW-Authenticate` and sends browsers to the login page. An API guard returns
   `Err(laravel::abort_with(401, MSG).with_header(WWW_AUTHENTICATE, challenge))` instead, which reaches the client as
