@@ -616,9 +616,22 @@ macro_rules! text {
 NavItem::new(text!("Users"), route!(users::index)?, NavIcon::Users)
 ```
 `spelled` is a `const fn` that asserts the text is no key such as `app.profile.title`. Name the constant: `cargo check`
-doesn't evaluate a `const { … }` block, so the mistake would only show in the build. The translation test then collects
-every `text!("…")` and asks for its German. Counter-proof: a plain `"Users"` and `text!("app.profile.title")` must
-both fail `cargo check`; a text missing from `lang/de.json` turns the test red (laravel-rust 0.5).
+doesn't evaluate a `const { … }` block, so the mistake would only show in the build. Counter-proof: a plain `"Users"`
+(E0308) and `text!("app.profile.title")` (E0080) must both fail `cargo check` (laravel-rust 0.5).
+
+Our packages take the same type from `laravel_rust_support::{Text, text}` (0.2.1) for every label a person reads:
+permissions, MCP areas, tenant settings.
+- Keep the `Text` and translate where it is shown: `lang::get!(label.english())`, while a request (or a command, a
+  job) runs, never ahead into a `static` or `OnceLock`, which would also keep one language for everyone. Outside the
+  application `lang::get!` panics: a constructor that translates says so under `# Panics`.
+- In page props the field stays a `Text`, `#[cfg_attr(feature = "typescript", ts(type = "string"))]`: the JSON is the
+  same, and the page translates it. Turning it into `&'static str` with `.english()` saves a major now and costs one
+  later.
+- Match and log by the stable name, never by the label; then a label that changes needs nothing in old log entries.
+
+The type proves the form, not the translation: test the declared labels, not the spelled ones (testing §1). A scan
+for `text!(` in the app's source misses the labels a package declares (`laravel_rust_mcp_access::WRITE`) and those
+behind a constant, and a German page then shows English.
 
 Localization comes from our crate `laravel-rust-localization` (started as a copy of `laravel-localization` 0.1.0,
 MIT). `laravel_rust_localization::Scope` is task-local and set only by the `DetectLocale` middleware. Console, jobs,

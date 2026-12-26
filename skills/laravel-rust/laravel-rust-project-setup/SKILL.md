@@ -162,8 +162,13 @@ and origin kept, unused parts left out) than waited for.
   Node 26 and fails on Node 24 (the directory is taken as a file) — name the test files.
 - A second job on `stable` with `continue-on-error` and a `::warning::` shows new lints without turning main red.
 - **On the day of a new Rust version its Docker image isn't there yet.** The job on stable then ends in its warning and
-  has checked nothing. When `rust:<stable>` is missing, take the pinned image, run
-  `rustup toolchain install <stable> --profile minimal -c clippy -c rustfmt` in it and set `RUSTUP_TOOLCHAIN`.
+  has checked nothing. Take every Rust other than the pinned one by rustup on the pinned image, not only when
+  `rust:<stable>` is missing: `rustup toolchain install <stable> --profile minimal -c clippy -c rustfmt` and set
+  `RUSTUP_TOOLCHAIN`. One way for every version, `--rust <version>` included.
+- **"Not run" is red, never "only a warning".** A local script that mimics the stable job may turn its findings into a
+  warning, as GitHub's `continue-on-error` does, but only when the result line names a failed lint or test. A job that
+  couldn't start (image, toolchain, network) or was killed (137) ends the whole run red, and the summary says why.
+  Counter-proof with stand-in `docker`/`cargo`/`curl` for each outcome.
 - **Automated toolchain bumps with `GITHUB_TOKEN`**: a push touching `.github/workflows/` is rejected (no
   `workflows` permission) — hence the version lives outside `ci.yml`; events caused by `GITHUB_TOKEN` start no
   workflows except `workflow_dispatch`/`repository_dispatch` — so `ci.yml` has `workflow_dispatch` and the bump
@@ -311,6 +316,15 @@ and origin kept, unused parts left out) than waited for.
   — in a worktree only, never in a tree others build from. A patch path **inside** the app's directory turns the
   crate into a workspace member that inherits the app's `[workspace.package]`; add it to `[workspace] exclude`.
 - A fresh scaffold has no `with_providers` call in `src/app.rs` yet; package READMEs must say where it goes.
+- **When a package moves a label from a key to English**, keep the German under the new key; deleting it with the old
+  key leaves the page English. Look at every page that shows the packages' labels after raising them, OAuth's consent
+  page included.
+- **In the build with tenants the `<pkg>:ui` commands need stores in the database:** `APP_ENV=local
+  CACHE_STORE=database SESSION_DRIVER=database QUEUE_CONNECTION=database` and an `APP_KEY`.
+- **`migrate:status` marks a migration dated before one that already ran as `pending, out of order`**, not `pending`.
+  A deploy check that greps `pending$` reports zero while migrations wait. Match ` pending(,|$)` and test the check
+  once against a database with something pending. Packages make this common: their migrations carry the package's
+  dates; `migrate --force` runs them all the same (laravel-rust 0.5).
 
 ## 7. Build directories and fresh clones
 

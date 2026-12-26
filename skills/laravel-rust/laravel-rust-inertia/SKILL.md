@@ -446,6 +446,24 @@ Prove it in the browser at phone size (390×844): change the record's version in
 and confirm in the dialog by keyboard. After the answer, `scrollY` is 0 (or the notice's top is inside the viewport)
 and `document.activeElement` is the notice; Escape on the dialog still returns the focus to its button.
 
+### 3.6 A box says one thing, and a disabled one isn't sent
+
+**Symptom:** saving a form takes away something nobody unticked: a permission given directly, once a role grants it too.
+**Cause:** the box was shown ticked and `disabled` because the value was inherited. A browser doesn't send a disabled
+control, and the server replaces the whole list with what it gets (`sync_permissions`).
+**Rule:** when a list is replaced as a whole, each box shows only what saving writes (the direct value) and stays
+usable. Say what comes from elsewhere as text beside it, tied with `aria-describedby`, and name the box with
+`aria-labelledby`, so the note isn't part of its name (the idea of spatie's direct and via-role permissions).
+
+```tsx
+<Checkbox id={id} name="permissions[]" value={name} defaultChecked={direct.includes(name)}
+          aria-labelledby={`${id}-label`} aria-describedby={viaRole ? `${id}-via` : undefined} />
+<Label id={`${id}-label`} htmlFor={id}>{label}</Label>
+{viaRole && <p id={`${id}-via`} className="text-muted-foreground text-sm">{t('Also through a role')}</p>}
+```
+Test what the form sends (`new FormData(form).getAll('permissions[]')`), not whether the box is locked; the server
+test of security §7.10 stays green when only the form is wrong (laravel-rust-permissions 0.13.1).
+
 ## 4. Pagination
 
 `paginate(n)` gives `current_page`, `last_page`, `previous_page_url`, `next_page_url`. A page past the last returns an
@@ -518,6 +536,11 @@ Test three cases: first open, reopen during the close animation, close during th
   workspace packages). Run it in a throwaway copy (package.json without local workspace packages, copy
   `vite.config.ts`), then move the blocks under `[data-theme='x']` / `.dark[data-theme='x']`; font variables into the
   theme, not `@theme inline`. `npx shadcn preset decode <code> --json` shows base color, font and radius.
+- **A shadcn `Badge` never breaks** (`h-5 whitespace-nowrap overflow-hidden`): in a table on a phone it is cut off, or
+  its whole text becomes the column's least width and the table grows past the screen. Give it
+  `className="h-auto whitespace-normal"`, and `wrap-anywhere` only for text without a place to break (names,
+  addresses), as it breaks ordinary words too. A column hidden on phones whose content matters is repeated under the
+  row's name with `md:hidden` and the column's header as a small label. Measure it (testing §9.2).
 - `npx shadcn add calendar` asks to overwrite `button.tsx`; answer no (`yes n | npx shadcn add …`) and check the
   diff — `--yes` does not answer that question.
 
@@ -705,6 +728,8 @@ before and after with `jq -S 'del(.version)'`.
 - [ ] No text only the server says in the shared `translations`; checked on a guest's page.
 - [ ] Secrets not in `useForm` defaults, not in props that stay in history.
 - [ ] Forms send every shown box and checkbox list explicitly (`false`, `[]`); hidden boxes not at all.
+- [ ] No box is `disabled` to show an inherited value; what comes from elsewhere is a note beside it (§3.6).
+- [ ] Badges in tables break (`h-auto whitespace-normal`); measured at phone width.
 - [ ] No native date inputs; calendar months, weekdays and labels in the app's language; calendar lazily loaded.
 - [ ] Hand-built panels give focus back on Escape.
 - [ ] A notice that belongs to no field scrolls itself into view and takes the focus; a confirmed dialog doesn't take it back.

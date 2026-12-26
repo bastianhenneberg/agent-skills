@@ -81,10 +81,29 @@ The most common failure in our reviews was not a bug in code but a test that sta
   once" instead of "wait for the confirmation"; both ended in the expected `500`. Make one counter-proof per place that
   writes (take away exactly this transaction), not one per test. When it stays green, look at the way first, with an
   `eprintln!` at each fork and `--nocapture`, and change the test after that.
+- **A mutation proves an assertion only if that assertion fails.** Compare the panic's line with the one you meant: a
+  mutation that also changes the answer's text fails earlier and proves nothing about the log. To try several with
+  one build, select them with an environment variable (`MUT=3`) in a throwaway commit, and run once without it first.
 - **Assert the stored state before the answer.** A test of "it still counts when a listener fails" that checks the
   status first stops at the `500` and never shows whether the count was lost.
 - **Moving texts between files: compare the whole map.** Load every key of every language from the old and the new state
   with a script and compare the values. Green tests show only the texts they name, not one that got lost.
+- **Test labels by their declared values, not by searching the source.** A search for `text!("…")` misses a label
+  that comes through a constant and every label a package declares (backend §6.1). Read what the app registers and
+  require each in `lang/de.json`, give the token and OAuth providers the same list, so a new package label goes red by
+  itself:
+
+  ```rust
+  let mut labels: Vec<Text> = Vec::new();
+  for group in app::permissions::declared().groups() {
+      labels.push(group.label());
+      labels.extend(group.permissions().iter().map(Permission::label));
+  }
+  labels.extend(app::mcp::abilities().map(|ability| ability.label())); // WRITE included
+  ```
+  Modules count whether on or off. The place counts too: a page translates from `lang/`, so German only in
+  `lang-server/` leaves it English. A list that only keeps a text in use demands no translation. Counter-proofs:
+  German missing, German only in `lang-server/`, a label behind a constant, a label from a package.
 - **A refusal that changes shape needs the new shape asserted on every path that produces it.** A limit with a minute
   and an hour bucket started answering with a message (`422` + field error for forms, `429` + `Retry-After` + message
   for JSON) instead of the framework's bare `429`. The tests checked the message after the minute was used up; the hour
@@ -567,6 +586,13 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   one to four tests in a row that the change didn't touch. Compare with the last release under the same load before
   blaming the change. Still so in laravel-rust 0.5.0, with one thread too. Only tests that fail while booting, with this
   statement, count as this; run the same commit again and report the red run as well.
+  It is the framework's rust-framework#1223, fixed by #1456 after 0.5.0: the slot's file lock goes before the
+  `laravel-sqlite` worker of the previous test has rolled back and closed. Until a release has it, a test helper may
+  wait, bounded (10 s), until no thread named `laravel-sqlite` is left (`/proc/self/task/*/comm`), on SQLite only,
+  with "remove once laravel-rust ships rust-framework#1456" beside it; a test that builds several apps drops each and
+  waits asynchronously before the next. `busy_timeout` and another journal don't help. Measured in laravel-rust-audit:
+  4 of 20 runs red without, 0 of 90 with. Before writing a framework issue, search `laravel/rust-framework` (not
+  `laravel/rust`) for one that exists.
 - **A throwaway Postgres takes 100 connections**, and a large test file uses them up: tests then panic while booting.
   Run it with `-- --test-threads=4`, or start the server with `-c max_connections=300`.
 - **The first database test binary after a rebuild is the one that times out under load.** Every change to the
@@ -1137,6 +1163,9 @@ Setup that works with the starter's Vite Plus:
   happy-dom's own locale is en, so a German assertion catches code that formats with the browser's language.
 - A test that reads source text should use `node:fs` (`globSync` + `readFileSync`), not `import.meta.glob(…?raw)`:
   knip treats the glob as imports and then considers every file used.
+- **Content shown twice, once per width, breaks `getByText`.** `hidden sm:table-cell` next to `sm:hidden` puts the
+  text into the document twice; queries for one element fail in the app's tests too. Search the starter's and the
+  apps' tests for the changed texts before a package releases such a page.
 - Prove "test code is not in the bundle" with byte-identical builds of the commit and its parent
   (`sha256sum` over `public/build`), not similar sizes.
 
@@ -1218,6 +1247,20 @@ Tests are not enough; look at the running app. What makes an E2E check count:
   DevTools bar: `ALTER DATABASE <db> SET log_statement = 'all'` on the throwaway Postgres, restart the app (new
   connections), send the request, count the `statement:`/`execute` lines since its timestamp, then `RESET`.
 
+- **Runs that share one saved session steal each other's one-time messages.** A token is created, but the dialog that
+  shows it once never appears, and only while another scene runs: flashed data goes to whichever request of the
+  session comes next. Run scenes in parallel only with their own accounts or sign-ins.
+- **Expected words don't find an untranslated one.** A check that looks for the German words it expects stays green
+  while another label on the page is English. Compare the whole list of labels, or read the page's full text in each
+  language.
+- **Playwright counts as a user gesture.** In Chromium `page.evaluate` and locator waits run with `userGesture: true`,
+  so `navigator.userActivation.hasBeenActive` read from the test is always `true`. To prove that audio stays silent
+  without activation: set up through `page.request` only, record `hasBeenActive` in an init script, open the page, wait
+  without touching it, then read what was recorded.
+- **Switching light and dark on an open page** (`emulateMedia`): wait for the colours, not for the `dark` class.
+  Components with CSS transitions show the old colours for some 300 ms; compare the computed background with that of
+  a page opened in the dark.
+
 ### 9.1 A real MCP client
 
 An MCP endpoint counts as working when a real client connects, not when curl gets JSON:
@@ -1231,6 +1274,8 @@ An MCP endpoint counts as working when a real client connects, not when curl get
   `tools/list` and one read and one write tool with the same token over HTTP, and assert the tool list matches the
   token's areas and the hidden records stay hidden there too.
 - Delete the token, its log entries and the isolated home afterwards.
+- A super admin's token holds none of their powers without the super-admin scope. For a probe give the person the
+  permissions themselves, and keep the refusal as a check of its own.
 
 ### 9.2 Phones: real touch, and nothing invisible on top
 
@@ -1253,6 +1298,12 @@ An MCP endpoint counts as working when a real client connects, not when curl get
   (`Emulation.setDeviceMetricsOverride` with `mobile: true`, `Emulation.setTouchEmulationEnabled`, a mobile user
   agent) and take the screenshots over the same connection; check `innerWidth`, `devicePixelRatio` and
   `navigator.maxTouchPoints` in the page before trusting the pictures.
+- **Measure overflow, don't only look.** At 1170×2532 (DPR 3) and at 360 px wide, every table and its badges end
+  inside `[data-slot=table-container]` (`scrollWidth <= clientWidth`, no element's right edge beyond it); 1440 too,
+  320, 768 and 1024 as a note. Measure the old page in the same stack with the same data first: when it fits as well,
+  the data are too short (long names without a break, German) and the run proves nothing. A layout fix has several
+  parts (hide a column, repeat it under the name on the phone, let a badge break): turn back each one alone; the old
+  page red as a whole proves only one of them.
 
 ### 9.3 Passkeys with Chrome's virtual authenticator (CDP)
 
@@ -1289,6 +1340,10 @@ No real devices or accounts: Playwright (`playwright-core` with `/usr/bin/chromi
 - [ ] A red run called "load" has its error text kept and was measured on a slowed database and the published version.
 - [ ] A package's `i18n.ts` tested with flat and grouped shared texts, the old file as counter-proof.
 - [ ] Every negative check has a positive control in the same capture, and errors are asserted by their reason.
+- [ ] Translations tested over the declared labels (packages' and constants included) in `lang/`, not by a source scan.
+- [ ] A mutation's red is the assertion meant (the panic's line).
+- [ ] Phone checks measure `scrollWidth` at 1170×2532 and 360 px against the old page; each part of a layout fix has
+      its own counter-proof.
 - [ ] A back-off or retry delay tested while new work keeps arriving; the reset after success counter-proofed by
       removing its call.
 - [ ] Every protection has a counter-proof that turns a test red — for rate limits also the key's scope; for

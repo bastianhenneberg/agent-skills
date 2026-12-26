@@ -484,8 +484,8 @@ the monitor's viewer) and then call the same `may` the routes call. In an app wh
 such as one where a super admin holds their super powers only through a token that opens a super-admin area, the
 README's straightforward wiring gives that super admin every ability through an everyday token (found by an
 install probe on the starter kit, laravel-rust 0.3.0, contacts 0.1.0). Rule: the README says so next to the holder
-trait and shows the way, e.g. asking `laravel_rust_api_tokens::current_token()` inside `may`, where `None` also means an
-agent without a token, not only the browser (`laravel-rust-security` §7.6a); a sentence that only says
+trait and shows the way, e.g. matching `laravel_rust_mcp_access::current_caller()` inside `may`: an agent has no token,
+so `current_token()` is `None` as in the browser (`laravel-rust-security` §7.6b); a sentence that only says
 "answer as the token lets them act" leaves the reader without the means.
 
 **A hook for what a token keeps back adds to what the person doesn't see; it never replaces it.** When a package

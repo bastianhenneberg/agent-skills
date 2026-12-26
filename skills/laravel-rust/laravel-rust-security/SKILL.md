@@ -1061,7 +1061,8 @@ rename migrations), not only in today's models, and probe with a token that reac
 read entries about people and nothing else (laravel-rust-audit 0.10.1).
 
 **`current_token()` is `None` for a caller without a token**, in the browser and for an agent that comes in another way
-(§7.6a). `None` alone therefore never means "the person in the browser, everything allowed".
+(§7.6a). `None` alone therefore never means "the person in the browser, everything allowed". Ask who is calling
+instead (§7.6b).
 
 ### 7.6a A second way in without a token must not get the holder's full rights
 
@@ -1094,6 +1095,48 @@ under `#[cfg(feature = "testing")]`. Call every tool as a super admin's agent, a
 so that "refused" means something. Counter-proof: `is_some_and` turned into `is_none_or`, and the area check taken out;
 each must go red. The test entrance believes whatever account a request names, so prove that it doesn't ship: search
 the release binary for its path and header, and find both in the test binary with the same command (mcp-access 0.14).
+
+**Refusing an agent one tool doesn't close the way to its result.** Symptom: a tool turns agents away, its tests pass,
+and an agent still gets what the tool would have given. Cause: another tool hands out a signed address, a request to it
+carries no agent any more, and a third tool approves what the agent started itself (a guest link, posted to, then
+let in from the lobby: a room token for the agent). Rule: name the result you protect, list every way to it, signed
+routes included, and refuse the agent the step where a person approves, not only the link, which it may read
+elsewhere. Write the detour as a test that walks it over HTTP (mcp-access 0.14.1).
+
+### 7.6b Code that gets only the account asks who is calling
+
+**Symptom:** a package's `may()` receives only the account and keeps a super admin's powers with
+`current_token().is_none_or(..)`. Over MCP the token is narrowed correctly, but the same super admin's agent at an
+entrance gets every power: it has no token either.
+**Cause:** "no token" was read as "the browser".
+**Rule:** keep who is calling as an enum next to the request, set once where the caller is known, and match on it:
+
+```rust
+// laravel-rust-mcp-access 0.14.3
+pub enum CurrentCaller {
+    Token(ApiToken),
+    Agent(Agent),
+}
+
+async fn may(&self, ability: Ability) -> laravel::Result<bool> {
+    let as_super_admin = self.is_super_admin()
+        && !matches!(current_caller().await, Some(CurrentCaller::Agent(_)));
+    // …
+}
+```
+- Set it at the entrance, right after the caller is known and before the rate limit, `may_reach` and the tools; at
+  `/mcp` right after the token is authenticated. A caller that is turned away (403, 401) is no caller: `None`.
+- Keep it in the request's context (`#[laravel::once]`, a value that can be set once and not replaced), not in a
+  global: it then holds in `laravel::task::spawn`, in a time limit and in the panic wrapper, and two holders at the
+  same time each see their own.
+- A queued job has a context of its own and sees `None`; so does one started with `dispatch_sync` in the middle of
+  a call. Decide before you start it.
+- Not `#[non_exhaustive]`: a new way in must make every app decide (backend §7).
+
+**Test:** an agent at the entrance (in the call, in `task::spawn`, after a pause), a token at `/mcp`, two holders at
+once with a pause inside the tool, a panic and a time limit that leave nothing behind, a browser route that sees
+`None`, and a turned-away token. Counter-proofs: set it before the check, one value per process, `is_none_or` in the
+example; each must go red.
 
 ### 7.7 Answers to a change can show the record to someone who may not read it
 
@@ -1200,6 +1243,26 @@ for `_method`), so don't promise `403` for those.
 **Test:** each case with a signed and an unsigned request, status and body; the body sent as JSON, form, multipart and
 `text/plain`; one that never ends; two holders with the same session name; a new `Mcp-Session-Id` per request.
 Counter-proofs: the check after the body, the holder out of the key, a panic as `500` (laravel-rust 0.5).
+
+### 7.10 Direct and inherited rights: one field, one meaning, in both directions
+
+**Symptom:** an account keeps a permission after the role that granted it is gone, or loses one given directly after
+a save; an agent reads a record, sends it back, and the role's permissions become the account's own.
+**Cause:** a tool answers `direct_permissions` and `permissions` (roles included) but takes the direct ones as
+`permissions`; a form leaves out a direct permission because a role grants it too (inertia §3.6).
+**Rule:**
+- A field means the same when read and when written. For a new tool give it the same name in both directions.
+- Where the names differ, the description names the source and the field: "pass the values you read under
+  `direct_permissions` as `permissions`". "Send back direct_permissions" is read as a field name: the agent sends a
+  field of that name, it is ignored, and the answer says "saved".
+- Refuse a field the input doesn't know instead of dropping it without a word (`#[serde(deny_unknown_fields)]`).
+- Keep direct and inherited apart: a direct permission stays when a role with the same permission is changed,
+  taken away or deleted, or all roles are cleared.
+
+**Test:** give X directly and through a role, then change the role, take it away, delete it, clear all roles: X is
+there each time. Walk the round trip of the tool: read, send back what the description says, compare the stored rows.
+If only the form is wrong these tests stay green, so test what the form sends too (laravel-rust-permissions 0.13.1,
+mcp-access 0.15.1).
 
 ## 8. Uploads
 
@@ -1445,6 +1508,17 @@ Checked with **webauthn-rs 0.6.2** and laravel-rust-authentication 0.4.0.
   renewable where the passkeys are, not under an app section that says "off".
 - `none` attestation, user verification `required`, RP ID and origin only from `APP_URL` (HTTPS with a domain name,
   localhost while developing); refuse switching passkeys on when `APP_URL` can't have them.
+- **A passkey the app uses for something else is never reported as unknown.** Symptom: a passkey made for signing a
+  document disappears from the password manager after someone tries it at the sign-in. Cause: the sign-in doesn't know
+  its credential id and calls `signalUnknownCredential`, which tells the authenticator to remove or hide it (WebAuthn
+  L3 §5.1.10.2). Rules:
+  - Such a passkey gets a `user.id` of its own: one with the same `rp.id` and `user.id` replaces the sign-in passkey on
+    the same authenticator (L3 §5.4).
+  - Before signalling, ask the app whether it uses the credential id elsewhere
+    (`uses_passkey_elsewhere`, laravel-rust-authentication 0.21), only for ids the package doesn't know, after the
+    throttle and the challenge, before the user handle; an error of the app answers `500` without the signal.
+  - The answer for "no" stays byte for byte the old one; test each step's order with a counter-proof, and with a
+    virtual authenticator that the passkey stays (`credentialDeleted` only for a truly unknown one).
 - **No ceremony in a cookie session.** The framework's default session driver is `cookie`, and the webauthn-rs state
   holds every allowed credential: a few passkeys outgrow the 4 KB a browser keeps (measured: 3 passkeys for a
   confirmation, 15 with 64-byte ids for a registration, 20 for the second step ≈ 9–11 KB). laravel-rust 0.3 lost the
@@ -1527,6 +1601,12 @@ the member the session names.
       the narrowed token of a privileged account.
 - [ ] A caller without a token (agent) reaches only what was opened for that way; no `is_none_or` on a token; tested
       through an entrance that exists only with `testing` and is proven missing from the release binary (§7.6a).
+- [ ] Code that gets only the account asks `current_caller()` and matches `Agent`; set at the entrance after the check,
+      kept in the request's context; jobs, `dispatch_sync` included, decided before they start (§7.6b).
+- [ ] Every way to a result refused to agents is listed and walked over HTTP, signed routes included (§7.6a).
+- [ ] A tool field means the same when read and written, or the description names source and field; unknown fields
+      refused; a direct right survives every change of the role that grants it too (§7.10).
+- [ ] A passkey the app uses elsewhere is asked about before `signalUnknownCredential` and has its own `user.id` (§10).
 - [ ] An MCP endpoint for signed callers: signature over the raw body first, unknown callers only `403`, known ones
       never `401`/`429`/`5xx`, the limit per holder and signed session (§7.9).
 - [ ] A refusal shown outside HTTP carries the status-setting error's message only, no causes or context;

@@ -113,6 +113,10 @@ laravel-rust-wayfinder, laravel-rust-api-tokens and the packages after them (lar
   skips every lint ("0 checks: 0 pass, 279 skip", then "no semver update required"). Run it again with
   `--release-type patch` to see what the public API really changed; when that is clean, the CHANGELOG's Semver
   section names where the minor comes from (a migration, a dependency whose types are in the API).
+  The same holds with your own rustdoc JSONs (`--baseline-rustdoc`, the way for a package that builds only with a
+  driver): `0.20` → `0.21` counts as major, and without `--release-type minor` it reports success after 0 checks.
+  Read the count in the output, never only "no semver update required". Its generated crate ignores
+  `[patch.crates-io]`: on an unpublished sibling it can't run until that one is out; say "not runnable" in the report.
 - **A type moved into another crate and re-exported** (`pub use laravel_rust_support::MenuItem;`) shows up as
   `struct_missing` even though `<crate>::MenuItem` still imports: semver-checks doesn't follow a re-export of a foreign
   crate's type. Check the path by hand (`grep 'pub use' src/lib.rs`), and judge the real change yourself (here
@@ -434,6 +438,10 @@ found before the publish). Check it the way a packager would: unpack the `.crate
    the app's full test run, its UI commands (`<pkg>:ui`, `wayfinder:generate`) and a look at the changed pages. In
    one round this probe found what the package's review and its builder had both missed: a retried transaction that
    saved a setting without its log entry. A hash changed after the probe needs the probe again.
+   **Raising a sibling also raises it in the prose.** README (translations included), guide and Upgrading notes name
+   versions in install lines and sentences that no compiler, doctest or test checks. Before the release commit search
+   them for every sibling's name and the package's own previous version, and compare each with `Cargo.toml`; name the
+   version in the notes ("raise `laravel-rust-mcp-access` to 0.15").
    **Commit messages of a public repository are English**, titles included; check `git log --format=%B <tag>..` before
    the review. To reword afterwards: `git rebase --exec` with a script that runs `git commit --amend -F <new message>`
    for each commit; `git diff <old HEAD> HEAD` must be empty. The hashes are new, so the full run and the review's
@@ -463,6 +471,8 @@ found before the publish). Check it the way a packager would: unpack the `.crate
    In a chain of packages each gets its own lock commit right before its release, and `git diff --stat <reviewed> HEAD`
    shows only `Cargo.lock`. The reviewer packs that commit themselves in a fresh clone and compares the sha256 with the
    builder's; one that only repeats the builder's number proves nothing.
+   To put the lock commit between the change and the release without `-i`: `git checkout --detach <change>`,
+   `git cherry-pick <lock> <release>`, `git branch -f main HEAD`; `git diff <old head> HEAD` must show only the lock.
    **Dev-dependencies count for the order too:** `cargo package` resolves them, so a package that needs a sibling only
    in its tests still comes after it.
    **The package's own entry in `Cargo.lock` follows the version only when cargo runs.** Symptom: after the release
@@ -553,6 +563,8 @@ Everything else (layout, lints, README outline, CHANGELOG, semver, reviews) is a
   file or a typo included, and rustdoc compares the `E0080` after `compile_fail` only on nightly. Make the snippet
   fail only by the check (input that exists and is otherwise valid), build the same line once in a scratch example
   and read the error, and keep a valid twin that compiles. Remove the `const { }` once: the doctest must go red.
+  Write the code after it (`compile_fail,E0080`); without nightly, `RUSTC_BOOTSTRAP=1 cargo test --doc` (in a build
+  directory of its own) makes rustdoc compare it too.
 - A test that counts any panic as a refusal (`catch_unwind(..).is_err()`): an index out of bounds inside the check
   passes as well, and mutants in the check survive. Downcast the payload (`&str`, then `String`) and compare the
   message; test the accepted edge cases too (`.a`, `..x`, a name exactly as long as a prefix, an input shorter than
