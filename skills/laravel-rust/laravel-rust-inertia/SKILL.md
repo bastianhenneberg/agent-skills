@@ -225,6 +225,7 @@ type Key = keyof typeof texts;
 ```
 Texts registered with `app.translations(..)` never reach the pages. Pass one that depends on the build as a prop.
 Counter-proof: a typo in one `t('…')` turns `types:check` red (localization 0.9).
+The fallback locale stays `en`, the language of the keys, or English readers see German (`laravel-rust-backend` §6.2b).
 
 ### 2.5 `props! { x }` shorthand only borrows
 
@@ -354,7 +355,9 @@ already by its id.
 - **Ask from the last item that came without a gap, not from the newest one shown.** The reader's own message arrives
   as the answer to their request while the socket is down; starting after it skips what others sent just before. Keep a
   mark (`completeUpTo`) that only the server's list and the subscribed channel move forward.
-- An offline copy (§2.12) stores that mark too, not only its rows.
+- An offline copy (§2.12) stores that mark too, not only its rows. It may move the mark forward only while the channel
+  has been subscribed without a break: name each subscription, keep its name with the copy, and read and write the
+  copy in one IndexedDB transaction, or two quick broadcasts lose one.
 - A list that follows its newest entry must also follow when older ones slip in before it. An effect that depends only
   on the last id doesn't run then; let it depend on the mark as well.
 
@@ -363,6 +366,15 @@ let someone else send, send one yourself, and reconnect: both are there, in orde
 newest shown, and the other's message stays missing. Check the scroll position in a browser, happy-dom has no layout.
 Without any catching up the message was missing from the server's props, never arrived, and was there after a reload; to
 see it, send and open the page at the same moment, several times (1 of 7 tries). (laravel-rust 0.5.)
+
+### 2.14 Your own action doesn't wait for its own broadcast
+
+**Symptom:** a page that marks something as seen (missed calls) still shows the counter "1 missed" for two seconds,
+though the database already says seen. **Cause:** the frame reloads the counter only when the broadcast comes back
+through the queue; a socket that connects later than the queue delivers misses it, and the count stays wrong until the
+next visit. **Rule:** update or hide what your own action changed in the page itself; broadcasts are for the other tabs
+and devices. Here the page that clears the counter shows none. An E2E check that waits up to 15 s for the counter to
+go stays green; look at the screenshot taken right after opening.
 
 ## 3. Forms
 
@@ -617,6 +629,33 @@ events while `clientHeight` is 0: one still pending when the panel closes arrive
 **Test:** in a browser, open the panel late, not right after the page has loaded; then scroll up, close and open it: it
 stays where it was. Counter-proofs: without the observer, and without the check of the height.
 
+### 6.8 A phone's menu closes when a page opens
+
+**Symptom:** on a phone the sidebar stays open over the new page after a tap on one of its links. **Cause:** shadcn's
+`Sidebar` is a sheet on a phone, and a persistent layout keeps it mounted across visits, so nothing closes it.
+**Rule:** close it once for the whole menu from Inertia's `before` event, not with an `onClick` per link; that also
+covers links in a dropdown rendered outside the sidebar.
+
+```tsx
+const { setOpenMobile } = useSidebar();
+
+useEffect(
+    () =>
+        router.on('before', ({ detail: { visit } }) => {
+            if (visit.method === 'get' && !visit.async) {
+                setOpenMobile(false);
+            }
+        }),
+    [setOpenMobile],
+);
+```
+
+`before` also fires for prefetches, `router.reload()` and polls; all of them are `async`, so without `!visit.async` a
+`<Link prefetch>` closes the menu before it is tapped. Signing out is a `POST` and leaves it alone. A search that
+visits by `GET` closes a menu opened while it was still waiting to send. The back button changes the page behind an
+open menu and leaves it open (popstate isn't a visit); close it there too if that matters. Test with the real router
+(`laravel-rust-testing` §8) and in a browser at 1170×2532 (Inertia 3.12).
+
 ## 7. Page-prop types generated from Rust (ts-rs)
 
 Checked with **ts-rs 12.0.1** (feature `serde-compat`), laravel-rust 0.3.0 and laravel-rust-wayfinder 0.3.5. Applies to any generator built on ts-rs,
@@ -744,4 +783,6 @@ before and after with `jq -S 'del(.version)'`.
       `PerformanceObserver`, messages only to the own registration's `activated` worker, no page fetched by the
       worker, the opened address from the navigation entry; proven with the server stopped and after a new build.
 - [ ] Encrypted history tested over HTTPS or `localhost` only.
+- [ ] What the own action changed is updated in the page, not after its broadcast (§2.14); a phone's menu closes on
+      a `GET` visit that isn't `async` (§6.8).
 - [ ] Code readable for people: domain names, short steps, framework forms, comments only for the why.

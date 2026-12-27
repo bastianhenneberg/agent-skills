@@ -1255,7 +1255,7 @@ a save; an agent reads a record, sends it back, and the role's permissions becom
 - Where the names differ, the description names the source and the field: "pass the values you read under
   `direct_permissions` as `permissions`". "Send back direct_permissions" is read as a field name: the agent sends a
   field of that name, it is ignored, and the answer says "saved".
-- Refuse a field the input doesn't know instead of dropping it without a word (`#[serde(deny_unknown_fields)]`).
+- Refuse a field the input doesn't know instead of dropping it without a word; for MCP tools see §7.11.
 - Keep direct and inherited apart: a direct permission stays when a role with the same permission is changed,
   taken away or deleted, or all roles are cleared.
 
@@ -1263,6 +1263,32 @@ a save; an agent reads a record, sends it back, and the role's permissions becom
 there each time. Walk the round trip of the tool: read, send back what the description says, compare the stored rows.
 If only the form is wrong these tests stay green, so test what the form sends too (laravel-rust-permissions 0.13.1,
 mcp-access 0.15.1).
+
+### 7.11 Unknown fields: refuse them after the right and the record
+
+**Symptom:** an agent sends `colour` where the tool reads `color`, the tool answers "saved", and nothing changed. Once
+unknown fields are refused, a check placed in the reader answers "unknown field" before "not found" or "not allowed":
+a stranger learns which records exist, and a tool that reads in two steps (the record first, the rest after its
+check) is refused for a field it would still read.
+**Cause:** which fields a call used is known only when the tool is done; a check before that guesses.
+**Rule** (laravel-rust-mcp-access 0.15.2):
+- Check after the tool has succeeded, against the fields it read, and roll the tool's transaction back on a refusal.
+  The rights check and the lookup come first, so a stranger gets the same answer with or without a surplus field.
+- A tool whose effect leaves its transaction (another database, a mail sent at once, an outside service) calls
+  `refuse_unknown_arguments()?` after its last `arguments` read and **before** that effect; the rollback can't take it
+  back.
+- Only the fields of the call itself are checked, not those inside one of them: validate a nested object yourself.
+  What `arguments` reads in a task the tool spawns doesn't count as read.
+- A schema says the same: `additionalProperties: false` closes an object only next to `properties` (even
+  `"properties": {}`); without them the server sees no declared fields and checks nothing. Never put it beside `oneOf`:
+  then the schema refuses every call. `{"type": "object"}` alone takes any field.
+- Who has the right can now try a call for free: a surplus field makes `users_create` tell whether an address is
+  taken without creating anything. Count such attempts in the same limits as real ones, and log them.
+
+**Test:** one test per app walks `tools/list` and asserts every tool's schema is closed. Per writing tool, a call with
+a surplus field leaves the database as it was **and** the same call without the field changes it (testing §1); a call
+with a surplus field from a caller without the right gets the plain refusal. Counter-proofs: check before the tool
+(the stranger learns of the record), check nothing, count every field as read.
 
 ## 8. Uploads
 
@@ -1606,6 +1632,8 @@ the member the session names.
 - [ ] Every way to a result refused to agents is listed and walked over HTTP, signed routes included (§7.6a).
 - [ ] A tool field means the same when read and written, or the description names source and field; unknown fields
       refused; a direct right survives every change of the role that grants it too (§7.10).
+- [ ] Unknown fields refused after the tool, with rollback, behind the rights check and the lookup; effects outside
+      the transaction come after `refuse_unknown_arguments()`; every schema closed with `properties` (§7.11).
 - [ ] A passkey the app uses elsewhere is asked about before `signalUnknownCredential` and has its own `user.id` (§10).
 - [ ] An MCP endpoint for signed callers: signature over the raw body first, unknown callers only `403`, known ones
       never `401`/`429`/`5xx`, the limit per holder and signed session (§7.9).

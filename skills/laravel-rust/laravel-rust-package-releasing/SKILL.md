@@ -117,6 +117,14 @@ laravel-rust-wayfinder, laravel-rust-api-tokens and the packages after them (lar
   driver): `0.20` → `0.21` counts as major, and without `--release-type minor` it reports success after 0 checks.
   Read the count in the output, never only "no semver update required". Its generated crate ignores
   `[patch.crates-io]`: on an unpublished sibling it can't run until that one is out; say "not runnable" in the report.
+- **Packing against an unpublished sibling.** `cargo package` resolves the sibling from crates.io and fails before
+  it is out. To test the `.crate` anyway: `cargo package --allow-dirty --exclude-lockfile --no-verify`, unpack it,
+  and run `cargo --config 'patch.crates-io.<sibling>.path="<clone>"' test --doc` there; the real `cargo package`
+  follows the sibling's publish. In a throwaway worktree of a dependent repository write the `[patch.crates-io]` into
+  its `Cargo.toml` (never the real tree's): `--config 'patch…'` didn't take effect for clippy there.
+- **`RUSTC_BOOTSTRAP` for rustdoc alone.** Set for the whole build it can break a dependency whose build script probes
+  for nightly features (`cap-primitives`: "`#![feature]` may not be used"). Name a wrapper in `RUSTDOC` instead, a
+  script holding `RUSTC_BOOTSTRAP=1 exec rustdoc "$@"`.
 - **A type moved into another crate and re-exported** (`pub use laravel_rust_support::MenuItem;`) shows up as
   `struct_missing` even though `<crate>::MenuItem` still imports: semver-checks doesn't follow a re-export of a foreign
   crate's type. Check the path by hand (`grep 'pub use' src/lib.rs`), and judge the real change yourself (here
@@ -305,11 +313,17 @@ weekly). Jobs:
 Tests that need a database bring a Postgres service in every job that runs them
 (`services: postgres`, `DATABASE_URL=postgres://postgres:postgres@localhost:5432/laravel`); a package with no
 database (localization) needs none. `rust-version.yml` proposes the newest stable once a week as a pull request.
-`scripts/rust-like-ci.sh` runs the Rust job's steps locally with the pinned version, against a Postgres of its own
-(data on `--tmpfs`, `laravel-rust-testing` §5).
+`scripts/rust-like-ci.sh` runs the Rust job's steps locally with the pinned version (rustup on `rust:1`,
+`laravel-rust-project-setup` §4), against a Postgres of its own (data on `--tmpfs`, `laravel-rust-testing` §5).
 It runs nothing else: before a release is handed to review, also run what the other jobs call, each in CI's version
 (spelling, cargo-shear, cargo-deny, the frontend's `npm ci`/`audit`/`types:check`/`check`/`test`, MSRV, laravel-rust
-minimum). A job that only GitHub ran turned red after the review twice (shear, spelling).
+minimum). A job that only GitHub ran turned red after the review three times (shear, spelling twice).
+**The reviewer compares the run with `ci.yml`.** Symptom: the full local run is green, the push is red in "American
+spelling". Cause: the verdict rested on `rust-like-ci.sh`, which runs the cargo steps only. Rule: list the steps of
+`.github/workflows/ci.yml`, run each one the script leaves out, and name in the verdict what ran. In the starter,
+`like-ci.sh` without arguments leaves out `rust-features`; run it as well. Publish only once the hosted CI is green in
+every job on exactly the release commit; that rule caught the spelling mistake before the crate went out.
+Before raising `.github/rust-version`, lint every package with the new Rust (`laravel-rust-project-setup` §4).
 
 ### README outline
 
@@ -641,6 +655,12 @@ Everything else (layout, lints, README outline, CHANGELOG, semver, reviews) is a
   `scripts/spelling-exceptions`, one `skip <file>` or `word <word>` per line with its reason above it
   (laravel-rust 0.3.0).
 
+- A doc example that calls `laravel::now()` → it compiles and panics when run: the clock needs an application.
+  Parse a fixed timestamp instead, and run `cargo test --doc` after every change to an example; clippy and
+  `cargo doc` don't run examples (laravel-rust 0.5.0).
+- A new variant of an enum the package stores or serializes → the release before it can't read rows the new one
+  wrote, so an app's rollback ends with the first such row. Say so in the Upgrading notes, or ship the reading side
+  one release ahead (`laravel-rust-backend` §3.6).
 - A lockfile raise of laravel-rust-wayfinder, even a patch, that leaves the package's checked-in
   `resources/js/wayfinder` alone → the test comparing them fails with "out of date: run `wayfinder:generate`"
   (0.4.1 changed the generated `build` in `index.ts` to encode a leading `//`). Regenerate them with the package's

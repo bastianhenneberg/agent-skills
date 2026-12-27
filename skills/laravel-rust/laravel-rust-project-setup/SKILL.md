@@ -146,11 +146,11 @@ and origin kept, unused parts left out) than waited for.
   have — write `map_or_else(Default::default, f)` (or `String::new`), which both accept; it also applies
   `allow-expect-in-tests` to helper functions in `tests/*.rs` — an `#[expect(clippy::expect_used)]` there is needed on
   1.99 and an error on 1.100. Write code that needs neither (`unwrap_or_else(|error| panic!(…))` in such helpers).
-- **Reproduce CI locally:** a script (`scripts/rust-like-ci.sh`) runs fmt, clippy and tests in `rust:<version>` with
-  `rustup component add rustfmt clippy`, `--user $(id -u):$(id -g)`, CARGO_HOME/target under `~/.cache`, and its own
-  Postgres in its own Docker network, the data on `--tmpfs` (`laravel-rust-testing` §5). Run it before every push to
-  main, next to the local toolchain. It mounts only the checkout: a `[patch]` pointing outside it must be copied in
-  for the run.
+- **Reproduce CI locally:** a script (`scripts/rust-like-ci.sh`) runs fmt, clippy and tests in an image built from
+  `rust:1` with the pinned Rust installed by rustup (below), `--user $(id -u):$(id -g)`, CARGO_HOME/target under
+  `~/.cache`, and its own Postgres in its own Docker network, the data on `--tmpfs` (`laravel-rust-testing` §5). Run
+  it before every push to main, next to the local toolchain. It mounts only the checkout: a `[patch]` pointing outside
+  it must be copied in for the run.
 - **One full run, on the final commit.** While building, run the tests of what you change; the full run of **every**
   job, with the tests per feature, is mandatory on the final commit before every release, tag and merge to main. A
   commit after it needs a new run. Between releases a job that builds each feature alone may only lint. Reason: full
@@ -161,10 +161,29 @@ and origin kept, unused parts left out) than waited for.
 - **The same goes for Node:** run frontend steps in `node:<the version in ci.yml>` too. `node --test js/` works on
   Node 26 and fails on Node 24 (the directory is taken as a file) — name the test files.
 - A second job on `stable` with `continue-on-error` and a `::warning::` shows new lints without turning main red.
-- **On the day of a new Rust version its Docker image isn't there yet.** The job on stable then ends in its warning and
-  has checked nothing. Take every Rust other than the pinned one by rustup on the pinned image, not only when
-  `rust:<stable>` is missing: `rustup toolchain install <stable> --profile minimal -c clippy -c rustfmt` and set
-  `RUSTUP_TOOLCHAIN`. One way for every version, `--rust <version>` included.
+- **Never tie the Rust version to a Docker image tag.** Symptom: right after a Rust release, raising
+  `.github/rust-version` breaks `rust-like-ci.sh` and `deploy/build-release.sh` with `manifest for rust:1.101.0 not
+  found`, while GitHub's jobs pass. Cause: Docker Hub publishes `rust:<version>` days after the release; GitHub
+  installs the toolchain with rustup and never waits for it. Rule: start from the floating `rust:1` and install the
+  exact version on top, the same way for the pinned Rust, `--rust <version>` and the newest stable:
+
+  ```bash
+  printf 'FROM rust:1\nRUN rustup toolchain install %s --profile minimal -c rustfmt,clippy && rustup default %s\n' \
+      "$version" "$version" | docker build -q -t "$image" - >/dev/null
+  ```
+
+  Don't pull `rust:1` on every run: the cached base keeps the rustup layer cached, and the next run installs nothing
+  until `rust:1` itself changes (a machine that doesn't hold the tag locally asks Docker Hub each time and installs
+  once after a rebuild there). Layers an image needs more (Node, `pg_dump`) come after the rustup layer, so every
+  variant shares it. A release build for an older glibc starts from `rust:1-bookworm` the same way (`--profile
+  minimal`, no clippy or rustfmt); its Debian must not be newer than the server's. Don't borrow another project's
+  image for a version: it may vanish. Checked with Rust 1.101.0.
+- **A new stable brings new lints: lint every repository before raising the pin, not a sample.** Clippy 1.101 added
+  `try_from_instead_of_from_str` and flags `items_after_test_module` where 1.100 didn't; each broke one package of
+  thirteen that the sample had left out. Run `scripts/rust-like-ci.sh <version>` (or `like-ci.sh --rust <version>
+  rust`) in each before the raise. The raise is then two commits: the script change once, and `.github/rust-version`
+  plus every doc that names the CI version (README "CI builds with …") in a commit of its own. Example versions in a
+  script's comments ("tries another version") stay newer than the pin.
 - **"Not run" is red, never "only a warning".** A local script that mimics the stable job may turn its findings into a
   warning, as GitHub's `continue-on-error` does, but only when the result line names a failed lint or test. A job that
   couldn't start (image, toolchain, network) or was killed (137) ends the whole run red, and the summary says why.
@@ -319,6 +338,14 @@ and origin kept, unused parts left out) than waited for.
 - **When a package moves a label from a key to English**, keep the German under the new key; deleting it with the old
   key leaves the page English. Look at every page that shows the packages' labels after raising them, OAuth's consent
   page included.
+- **Prove that a generator ran.** "`<pkg>:ui` leaves no diff" also holds when the command never started, for example
+  because the cache store `memory` stops the boot outside `local`. Check the exit code, and first append a line to
+  every file it writes: a clean `git status` afterwards shows that it wrote them.
+- **A lift that needs every package's new version goes in two commits.** A test over all MCP tools (every tool has a
+  closed schema, `laravel-rust-security` §7.11) is green only once each package with tools has the new version. Commit
+  the first lift (the core packages) on its own and take the others in locally by `[patch]`; commit the second lift once
+  they are published. Only the lift commits build with `--locked`: in between, `Cargo.toml` already asks for the new
+  version.
 - **In the build with tenants the `<pkg>:ui` commands need stores in the database:** `APP_ENV=local
   CACHE_STORE=database SESSION_DRIVER=database QUEUE_CONNECTION=database` and an `APP_KEY`.
 - **`migrate:status` marks a migration dated before one that already ran as `pending, out of order`**, not `pending`.

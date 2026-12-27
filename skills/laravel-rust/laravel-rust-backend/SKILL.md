@@ -472,6 +472,12 @@ pub fn last_used_module(&self) -> Option<ModuleName> {
 The text column doesn't change what input needs: a `#[laravel::input]` field of an enum type (the module in
 `modules_switch`) still needs `#[derive(Enum)]` on the enum — that is what makes it validatable.
 
+**A new variant makes a rollback unsafe.** Symptom: after rolling back to the previous release, pages answer 500 with
+`error occurred while decoding column …: unknown variant`. Cause: the migration is additive and the old binary starts
+fine, but rows the new release wrote hold a value the old enum can't decode. Rule: ship the variant so the old release
+can read it (or falls back) one release before the first write, or write down that the rollback ends with the first
+such row. Rehearse it: the old binary on the migrated database with one row of the new kind (laravel-rust 0.5.0).
+
 ### 3.7 `is_in` binds one parameter per value — Postgres stops at 65 535
 
 **Symptom:** a query with `Column::is_in(ids)` (or `col(..).is_in`) over a very long list fails with
@@ -485,6 +491,11 @@ the rows; no panic. Duplicate values count against the limit.
 **Rule:** a public function that passes a caller's list of any length into `is_in` names the limit in its `# Errors`
 (or works in chunks, and then no longer promises "one query"); remove duplicates before binding. Lists the size of a
 page are far below it.
+
+### 3.8 A time from the caller can be finer than the column
+
+A time handed in by a caller can be finer than the column keeps. Cut it to the connection's `time_precision` before
+you write and return it, or the broadcast and the answer differ from what a later read gives (laravel-rust 0.5.0).
 
 ## 4. Input
 
@@ -769,6 +780,23 @@ slug: String,
 
 **Test:** go through the package's required fields, demand a label and its translation for each, and send an empty form
 in every language. Counter-proof: take one label out. (laravel-rust 0.5, laravel-rust-multi-tenant 0.6.)
+
+### 6.2b English keys need English as the fallback locale
+
+**Symptom:** with `APP_FALLBACK_LOCALE=de`, a person reading English gets German sentences, on Inertia pages too, and
+nothing fails.
+**Cause:** with the English text as the key, `lang/en.json` is almost empty by design. A text is looked up in the
+current language, then in the fallback, and only then the key itself is taken; the German file answers first.
+**Rule:** the fallback is the language of the keys, `en`, which is the default: leave the variable out of `.env`.
+laravel-rust-localization 0.10 refuses to start an app that offers English with another fallback, and its message
+names the variable; an app that doesn't offer English may still set one. Before deploying 0.10, check the server's
+`.env`: a fallback other than `en` there stops every command, `migrate` included. Don't overwrite the value silently
+in your own code: the `.env` would then hold a value that does nothing.
+
+**Moving to English keys, field names stay keys.** The validator looks a field up by its name in words (`vat id`), not
+by its English label (`VAT ID`). Keep the field name as the key and put the deviating English into `en.json`. Compare
+every old key with the new result in every locale by script, and search the tests for checks of absence that still
+use the old format (`laravel-rust-testing` §1).
 
 ### 6.3 A library "timeout" is rarely a total timeout
 

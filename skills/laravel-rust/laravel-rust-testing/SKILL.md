@@ -23,6 +23,19 @@ The most common failure in our reviews was not a bug in code but a test that sta
   that *is* in the same capture; "refused" needs the same request with a valid credential that passes. For an error,
   assert the particular reason (the message, the field, the status), not only "failed": a test that refuses for some
   other reason (a missing CSRF token, a typo in the route) stays green on code without the guard.
+- **A test that something stays, or doesn't happen, must also prove that the action works.** Symptom: a test changes
+  A and asserts B untouched, and stays green when A is never stored; "a refused call changed nothing" stays green on
+  a fixture where the call can't work at all (a tenant row without its database: without the guard the call fails
+  with 500 anyway). Rule: assert A after every step, next to B, and next to "refused, nothing changed" make the same
+  call without the refused part (the surplus field, the missing right) and assert that it changes the value. Counter-
+  proofs: turn the write into a no-op and expect red; remove the guard once and read *why* the test fails: on the
+  changed value, not on another error (laravel-rust-permissions 0.13.1, laravel-rust-multi-tenant 0.8.1).
+- **A check of absence with a key that can't exist proves nothing.** After translation keys changed from dotted names
+  to English text, `lacks_text("app.users.hint")` stays green whatever the page sends. When a key format changes,
+  search the tests for checks of absence in the old format; rewrite each to the new key, or delete it if the text is
+  gone everywhere.
+- **A local full run proves the steps it runs.** Name them in the verdict and compare them with
+  `.github/workflows/ci.yml` (`laravel-rust-package-releasing` §3, CI).
 - **"Never test the framework" has one exception: a security decision that rests on framework behavior.** The
   official testing skill is right that the framework's own features need no app tests. Where your protection relies
   on a fallback of the framework (an unknown path's answer, `host()` without a header, the router's 405), test that
@@ -551,7 +564,8 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
 ## 5. The test database
 
 - Each `#[laravel::test]` runs on its own database copy in a rolled-back transaction (`refresh_database()`); tests
-  need a reachable Postgres at `DATABASE_URL` (or SQLite set explicitly).
+  need a reachable Postgres at `DATABASE_URL` (or SQLite set explicitly). Give the port (`…@host:5432/…`): tests that
+  put a proxy in front of the database's socket address fail with "invalid socket address" without it.
 - Test databases are always **fresh**: a migration that assumes an older schema the framework now builds differently
   fails at boot of every test — good, that's the check for "safe on fresh and old databases". The old case needs a
   manual run against a copy of an existing database.
@@ -1166,6 +1180,15 @@ Setup that works with the starter's Vite Plus:
 - **Content shown twice, once per width, breaks `getByText`.** `hidden sm:table-cell` next to `sm:hidden` puts the
   text into the document twice; queries for one element fail in the app's tests too. Search the starter's and the
   apps' tests for the changed texts before a package releases such a page.
+- **Test what Inertia's router tells with the real router.** Don't dispatch hand-made `inertia:before` events: such a
+  test only repeats your assumption about `async`. Let the router begin the visit and call it off before it reaches a
+  server: `const stop = router.on('before', () => false);`. If `setup.ts` stubs `router.visit`, restore it in that
+  file with `vi.spyOn(router, 'visit').mockRestore()`. `router.reload()` needs an initialized page and throws without
+  one; use `router.visit('/', { only: [...], async: true })` for a background visit and check a real reload in a
+  browser (Inertia 3.12).
+- **Compare a list of exceptions by occurrence, not by name.** A test that scans source for calls with a non-literal
+  argument and compares `new Set(found)` with an allow list lets every later call through whose variable is named like
+  an exception (`text`, `key`). Compare the sorted list itself.
 - Prove "test code is not in the bundle" with byte-identical builds of the commit and its parent
   (`sha256sum` over `public/build`), not similar sizes.
 
@@ -1403,4 +1426,6 @@ No real devices or accounts: Playwright (`playwright-core` with `/usr/bin/chromi
       read from each screenshot; guests start afresh per language; `#` links opened after `about:blank`); CSRF probes
       measured on the state with positive controls; MCP with a real client; phones with real touch events and
       `elementFromPoint` on actions next to floating elements.
+- [ ] Every "stays"/"nothing changed" test has a call next to it that does change it; checks of absence use the
+      current key format (§1).
 - [ ] Code readable for people: domain names, short steps, framework forms, comments only for the why.
