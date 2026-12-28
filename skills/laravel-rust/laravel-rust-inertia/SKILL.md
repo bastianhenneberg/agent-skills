@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-inertia
-description: Inertia v3 + React + Tailwind 4 + shadcn traps in Laravel for Rust apps that the starter's inertia-frontend skill doesn't cover — toasts via flash, success vs navigate, props shadowing shared props, shared props skipped for JSON and a root view that copes, prefetch and server side effects, props in browser history and encrypted history over plain HTTP, a proxy's 502 shown as a dialog, settings that jump back after Back, prefetched pages after a change, messages missed before a channel subscription, lists in hidden panels, text keys the type check knows, an offline copy kept by a service worker, useForm defaults and unsent checkboxes, 409 redirects, records deleted while open, date fields, focus and focus rings, lazily loaded parts that fail, shadcn and Tailwind setup, vite-plus, and page-prop TypeScript generated with ts-rs. Use when building or reviewing pages, forms, toasts, shared props, layouts, lazy parts and error boundaries, service workers, typed page props, or the frontend build.
+description: Inertia v3 + React + Tailwind 4 + shadcn traps in Laravel for Rust apps that the starter's inertia-frontend skill doesn't cover — toasts via flash, success vs navigate, props shadowing shared props, shared props skipped for JSON and a root view that copes, prefetch and server side effects, props in browser history and encrypted history over plain HTTP, a proxy's 502 shown as a dialog, settings that jump back after Back, prefetched pages after a change, messages missed before a channel subscription, lists in hidden panels, text keys the type check knows, an offline copy kept by a service worker, useForm defaults and unsent checkboxes, edit forms that send only what changed, 409 redirects, records deleted while open, date fields, focus and focus rings, lazily loaded parts that fail, shadcn and Tailwind setup, vite-plus, and page-prop TypeScript generated with ts-rs. Use when building or reviewing pages, forms, toasts, shared props, layouts, lazy parts and error boundaries, service workers, typed page props, or the frontend build.
 ---
 
 # Laravel Rust: Inertia frontend traps
@@ -146,6 +146,9 @@ prop named like a field of the `SharedProps` struct or `errors`. Props a middlew
 localization package's) aren't checked: where the root view reads one, test it on every page that has own props
 (`assert_see_html(r#"data-theme="…""#)`).
 
+A package's page never names a prop like a shared prop of an application (`name`, `auth`, `locale`): its author can't
+see the clash, and the generator stops only on the fields of the app's own shared props.
+
 ### 2.2a Shared props skipped for JSON requests: the root view must not need them
 
 The Inertia middleware runs `share()` before every answer of the `web` stack, also when the handler answers JSON and
@@ -235,6 +238,10 @@ For a nested `Props` value write `x => x`; the shorthand borrows, and the nested
 
 Pass finished breadcrumb text through `Page.layout = (props) => ({ breadcrumbs: … })` instead of a generic on
 `usePage`; layout props include the shared props, translations included.
+
+An app that picks the frame by page name needs every new guest page of a package in its list of pages without the frame.
+Otherwise the page asks for a signed-in person's props and breaks for a guest. After raising a package open each new
+page signed out.
 
 ### 2.7 Per-request values: compute once
 
@@ -399,20 +406,32 @@ headers, or `redirect: 'manual'` and assert the `302` and its `Location`. (larav
 An HTML/Radix checkbox that isn't ticked is left out of `<Form>` data, and so is `roles[]` when nothing is ticked.
 If the server reads "left out" as "unchanged" (it should, `laravel-rust-backend` §4.1), unticking then changes nothing;
 if it reads it as "off/none", every JSON or MCP caller that leaves the field out loses rights silently. Fix it in the
-form, not in the handler — `<Form transform>` states what is shown:
+form, not in the handler: `<Form transform>` says what is ticked.
+
+**A new record sends everything. A change sends only what differs from what the form showed when it opened:** an
+unticked box as `false`, an emptied list as `[]`, the rest not at all.
+**Symptom** of sending every shown box on a change: one admin has a form open, another switches the account off, the
+first saves a new name, and the account is on again. The form sent `is_active: true`, which nobody had ticked.
 
 ```tsx
-// An unticked box sends nothing, which the server reads as unchanged, so the form says what is ticked.
-transform={(data) => ({
-    ...data,
-    is_active: 'is_active' in data,
-    roles: data.roles ?? [],
-    permissions: data.permissions ?? [],
-    ...(super_admin ? { may_act_as_super_admin: 'may_act_as_super_admin' in data } : {}),
-})}
+// What the form showed when it opened: a refused save brings newer props, while the boxes keep their ticks.
+const [opened] = useState(() => shown(user)); // { name, email, is_active, roles }
+
+transform={(data) => {
+    // An unticked box and an empty list send nothing, so the form says what is ticked.
+    const now = { ...data, is_active: 'is_active' in data, roles: sorted(data.roles ?? []) };
+    return user ? changed(now, opened) : now;
+}}
+
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const changed = (now: Values, opened: Values) =>
+    Object.fromEntries(Object.entries(now).filter(([field, value]) => !same(value, opened[field])));
 ```
-Send a box only when the form shows it (a hidden box is not "off"). Vitest: spy on `router.put` and assert the sent
-object for ticked, unticked, empty lists and the hidden box; a counter-proof without the transform must go red.
+Leave a box the form doesn't show out of both sides (hidden is not "off"). What counts as "opened" is §3.7.
+**Test:** Vitest, spy on `router.put` and assert the whole object sent: ticked, unticked, emptied list, hidden box,
+nothing changed (`{}`). Then the case above: `rerender` with `is_active: false`, rename, save, and expect only the name.
+Counter-proofs, each red there: send every box; compare with the current props. In the browser switch the account off
+in the database after the form has opened; after the save it is still off (laravel-rust 0.7.0).
 
 ### 3.4 Date fields: never `<input type="date">` in a translated app
 
@@ -475,6 +494,42 @@ usable. Say what comes from elsewhere as text beside it, tied with `aria-describ
 ```
 Test what the form sends (`new FormData(form).getAll('permissions[]')`), not whether the box is locked; the server
 test of security §7.10 stays green when only the form is wrong (laravel-rust-permissions 0.13.1).
+
+### 3.7 "Only what changed" needs the right thing to compare with
+
+Four ways a form that sends only changes (§3.3) still writes back what somebody else changed (laravel-rust 0.7.0):
+
+- **Not the current props.** A refused save brings the record as it is now, but an uncontrolled box keeps its old tick:
+  compared with the new props it looks changed by hand. Keep the values the form opened with (`useState(() => …)`), and
+  take a new value only into fields the person left alone, mounting those anew by `key`; say in a notice that the
+  record changed meanwhile. The server compares under its lock (`laravel-rust-backend` §3.3).
+- **What the field can hold, not what the record holds.** An `<input>` drops line breaks, an email input also trims, a
+  `<textarea>` turns CRLF into LF. A value set over the API then always looks changed, and a save of another field
+  overwrites it. Shape the opened value as the field does: `value.replace(/[\r\n]/g, '')` for an input,
+  `value.replace(/\r\n?/g, '\n')` for a textarea. Test a value with `\r\n`, leave it alone, change another field: only
+  that one is sent (happy-dom is no judge here, `laravel-rust-testing` §8).
+- **Per record.** After "create" redirects to the edit page of the same component, Inertia can keep the component's
+  state, and the new record is compared with the empty form. Give the form `key={action}`. After a save that stays on
+  the page mount it anew too, or changing a value back is taken for "unchanged". Test: `rerender` from the empty record
+  to the created one shows no notice, and saving sends `{}`.
+- **A list with what was shown.** Two people each add a role: the second one's full list takes the first one's away.
+  Send `roles` with `roles_seen` (the opened list), and let the server apply what was added and removed.
+
+### 3.8 `useForm({ ...props })` doesn't follow the server
+
+**Symptom:** switching "anyone may register" on makes the server switch "confirm the address" on too. It is stored, but
+the page shows that switch off until a reload, and the next save may send it as off.
+**Cause:** `useForm` takes its values once, when it mounts; after the save the page has new props and the form its old
+data. **Rule:** when saving one value can change another, set the form from the answer:
+
+```tsx
+form.put(action, {
+    // Inertia then takes these values as the new defaults, so the save button greys out.
+    onSuccess: ({ props }) => form.setData((props as unknown as PageProps<'admin/Settings'>).methods),
+});
+```
+**Test:** answer the save with props in which a second switch differs, and expect that switch to show it; counter-proof
+without `setData`. In the browser read every switch after the save, not only the one clicked (Inertia 3.11).
 
 ## 4. Pagination
 
@@ -555,6 +610,14 @@ Test three cases: first open, reopen during the close animation, close during th
   row's name with `md:hidden` and the column's header as a small label. Measure it (testing §9.2).
 - `npx shadcn add calendar` asks to overwrite `button.tsx`; answer no (`yes n | npx shadcn add …`) and check the
   diff — `--yes` does not answer that question.
+- **A long dialog title runs under the close button.** The button lies over the top right corner, and the title doesn't
+  know it. When `showCloseButton` is on, give `DialogContent` `**:data-[slot=dialog-title]:pr-8`, and `SheetContent` the
+  same with `sheet-title`; titles take `leading-snug` instead of `leading-none`, or two lines touch. Check with a long
+  name in the longest language on a phone.
+- **A textarea widens its grid.** *Symptom:* on a phone one long address without spaces pushes every field of the form
+  past the edge. *Cause:* shadcn's `Textarea` has `field-sizing-content`, and a grid without columns of its own sizes
+  its column by the content. *Rule:* `grid grid-cols-1 … xl:grid-cols-2`, never `grid xl:grid-cols-2` alone. *Test:*
+  testing §9.2; counter-proof without `grid-cols-1`.
 
 ### 6.3 Closing a panel with `inert` drops the focus onto `<body>`
 
@@ -777,7 +840,11 @@ before and after with `jq -S 'del(.version)'`.
 - [ ] Behind a proxy, 502/504 count as no connection (Inertia `onHttpException`, service worker); the app's own 500/503 stay visible.
 - [ ] No text only the server says in the shared `translations`; checked on a guest's page.
 - [ ] Secrets not in `useForm` defaults, not in props that stay in history.
-- [ ] Forms send every shown box and checkbox list explicitly (`false`, `[]`); hidden boxes not at all.
+- [ ] A new record sends every shown box and list; a change only what differs from the values the form opened with
+      (`false`, `[]`), hidden boxes not at all; an account switched off meanwhile stays off (§3.3, §3.7).
+- [ ] The opened values are shaped like their fields (line breaks), and the form is keyed by the record (§3.7).
+- [ ] A form whose save can change other values is set from the answer's props (§3.8).
+- [ ] Grids with a textarea have `grid-cols-1`; dialog and sheet titles keep clear of the close button (§6.2).
 - [ ] No box is `disabled` to show an inherited value; what comes from elsewhere is a note beside it (§3.6).
 - [ ] A phone's menu closes on a link and on back and forward, not on background visits (§6.8).
 - [ ] Badges in tables break (`h-auto whitespace-normal`); measured at phone width.

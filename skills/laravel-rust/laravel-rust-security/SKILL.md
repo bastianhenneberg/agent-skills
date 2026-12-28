@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-security
-description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, lockout, credential stuffing), second-factor and recovery-code storage, one check per path (side paths, field listeners, security stamps, ending sessions and remembered browsers, one lock order, the log in the change's transaction, listeners that must not decide whether a guess counts, rights the framework reads from a missing value, its own second factor beside yours, session checks on `api` routes), untrusted request data (host/IP fallbacks, values that follow the host, on-demand certificate gates, derived database connections, DNS answers), tenant and provisioning database roles, child process environments and restoring a dump as the app's role, routes hidden like an unknown path, secrets in logs, `Debug` and error texts, translations every guest can read, constant-time comparison, code a package generates, admin/MCP tools that change accounts, agents that call without a token, MCP endpoints for signed callers, look-alike names, uploads, downloads of personal data, security headers and a strict nonce CSP, passkeys, Reverb channels. Use when building or reviewing sign-in, registration, reset, 2FA, rate limits, access gates, API tokens and OAuth grants, account-changing admin or MCP tools, tenant provisioning, response headers/CSP, real-time channels, or anything that logs request or mail data.
+description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, lockout, credential stuffing), second-factor and recovery-code storage, one check per path (side paths, field listeners, security stamps, ending sessions and remembered browsers, one lock order, the log in the change's transaction, listeners that must not decide whether a guess counts, rights the framework reads from a missing value, its own second factor beside yours, session checks on `api` routes), untrusted request data (host/IP fallbacks, values that follow the host, on-demand certificate gates, derived database connections, DNS answers), tenant and provisioning database roles, child process environments and restoring a dump as the app's role, routes hidden like an unknown path, secrets in logs, `Debug` and error texts, translations every guest can read, constant-time comparison, code a package generates, admin/MCP tools that change accounts, agents that call without a token, MCP endpoints for signed callers, look-alike names, uploads, downloads of personal data, security headers and a strict nonce CSP, passkeys, Reverb channels, social login (Google, GitHub, Microsoft). Use when building or reviewing sign-in, social login, registration, reset, 2FA, rate limits, access gates, API tokens and OAuth grants, account-changing admin or MCP tools, tenant provisioning, response headers/CSP, real-time channels, or anything that logs request or mail data.
 ---
 
 # Laravel Rust: security traps
@@ -90,6 +90,13 @@ per account), NIST SP 800-63B §3.2.2, RFC 6177 (an IPv6 client by its /64).
   so an attacker behind the office IP can't hold up the owner's browser. Slow down instead of hard-locking.
 - Same answer for an address with and without an account (status, message, `Retry-After`); test it by comparing both
   responses. Apply the same budget to second-factor codes and password confirmation.
+
+**A request that names nobody yet is counted per network, and generously.** Symptom: at eight o'clock the seventh
+colleague of an office can't start signing in with Google. Cause: the limit "per identifier and network" (6 a minute)
+ran with an empty identifier, so it became one budget for everybody behind the same address. Rule: where the request
+carries no identifier (a passkey's options, the start and the way back of a social login) use only the wide budget per
+network, 30 a minute. Test: seven people from one network within a minute all get through, and the 31st request is
+refused; counter-proof with the narrow limit (laravel-rust-authentication 0.23.0).
 
 (laravel-rust-authentication 0.6.4 on laravel-rust 0.2.0.)
 
@@ -346,6 +353,11 @@ async fn user(&self, request: &mut Request) -> laravel::Result<Option<U>> {
   behind no guard `token_can` is always `true`, so a policy shared by a route and a tool is strict in the route and open
   in the tool. Ask the token there (`McpRequest::token()`, `CurrentCaller::Token(token)` with `can`), and say so in the
   guide.
+- **A right doesn't know the token.** `RequirePermission` asks what the person may do, not what the token may: a token
+  for reading, held by an administrator, passes it on a route that writes. Routes a token can reach need both,
+  `RequirePermission` and `RequireScopes::all(["orders:write"])`, or `token_can` in the policy. Test with
+  `.acting_as(&admin).with_scopes(["orders:read"])` → `403`, and the same with the right scope → through: without
+  `with_scopes` a test's user holds every scope and shows nothing.
 - At every framework upgrade search the release for new checks that fall back to "allowed", and list your guards and
   entrances against them.
 
@@ -836,6 +848,13 @@ URLs built from values must not start with `//`: a route whose first segment is 
 became `//evil.test/…`, a link to another host. Strip or encode a leading slash of a value that fills the first
 segment, and test it (laravel-rust-wayfinder 0.4.1).
 
+**SQL that takes no parameters** (`CREATE ROLE … PASSWORD`, a default in DDL): write the value with the connection's own
+`escape`, `db::default_connection()?.escape(text)?`, not with `replace('\'', "''")`. The hand-written form is open where
+the server reads backslashes: MySQL by default, Postgres with `standard_conforming_strings = off`. `escape` knows the
+driver and doesn't depend on the server's setting; it refuses text with NUL. It escapes **values, not names**: a table
+or role name comes from a fixed list or passes a strict pattern. Test with `\'; DROP TABLE x; --` on every driver, on
+Postgres with that setting off too; counter-proof with `replace` (laravel-rust 0.7.0).
+
 ## 5. "Like a path that doesn't exist"
 
 **A 404 protects nothing by itself.** It only hides that something exists; the real protection is the check behind
@@ -929,6 +948,9 @@ foreign id for the same answer. Checked against laravel-rust 0.3.0.
   (`laravel-rust-events/src/broadcast.rs` → `laravel::broadcast`), not the package name; `log` records bridged into
   tracing have target `"log"` with the real one in field `log.target`. Prove every target filter with
   the real framework call, not a hand-written line.
+- **Masking the values in SQL needs the database's dialect.** `"x"` is a name on Postgres and text on MySQL,
+  `$tag$…$tag$` is text only on Postgres, a backslash escapes or doesn't. Take `QueryInfo::driver` along, and mask what
+  you can't read for certain. Test it against the databases themselves (`laravel-rust-testing` §1).
 - A security filter must fail **closed** on unknown input; heuristics over build paths (`registry/src`, vendor, Nix,
   Bazel, `--remap-path-prefix`) only reduce noise.
 - Request lines log at `info` only with `APP_ENV=local`, at `debug` otherwise — but the reverse proxy's access log
@@ -1404,6 +1426,9 @@ check) is refused for a field it would still read.
 a surplus field leaves the database as it was **and** the same call without the field changes it (testing §1); a call
 with a surplus field from a caller without the right gets the plain refusal. Counter-proofs: check before the tool
 (the stranger learns of the record), check nothing, count every field as read.
+For "the right before the record" compare the refusals **with each other**: the caller's own, a stranger's and a missing
+id give the same answer, word for word. A test that compares two ways of calling for one id stays green with the order
+turned round.
 
 ## 8. Uploads
 
@@ -1703,6 +1728,74 @@ app does not have client messaging enabled." and passes nothing on), names it in
 has a check that sends one client event and expects 4301. "Typing" goes through a throttled route that broadcasts with
 the member the session names.
 
+## 12. Social login (Google, GitHub, Microsoft, your own provider)
+
+Checked with **laravel-rust 0.7.0** (`laravel::auth::social`) and laravel-rust-authentication 0.23.0. The framework
+brings the redirect, `state`, PKCE and the exchange; it sends no `nonce`. Whom the profile belongs to is up to you.
+
+### 12.1 The key of a person is issuer and subject, never the address
+
+**Symptom:** none until two people share a number: account 42 of a company's own GitHub server signs in as account 42 of
+github.com, or a person of one Microsoft tenant as one of another.
+**Cause:** the profile's `id` is unique only at whoever gave it out, and one provider name can stand for many.
+**Rule** (OpenID Connect Core §5.7, OWASP ASVS 6.8.1): store a unique key of provider, issuer and id.
+
+```rust
+fn subject_hash(user: &social::User) -> String {
+    sha256_hex(json!([user.provider, issuer(user), user.id]).to_string())
+}
+```
+- **Microsoft:** the tenant `tid` (in `user.raw`) **and** the object id `oid` (the framework's `user.id`); never `oid`
+  or `sub` alone.
+- **GitHub:** the server's address when `GITHUB_URL` isn't github.com.
+- Decide this before the first release: a stored hash can't be recomputed later. A hash also spares you MySQL's
+  comparison without upper and lower case.
+
+**Test:** two `social::User::fake` with the same id and different `tid` are two people; counter-proof without the
+issuer.
+
+### 12.2 Never link by email
+
+**Symptom:** whoever gets hold of an address at a provider (a tenant whose administrator writes any address, a domain
+that changed hands, a provider that doesn't check) is signed in to the account with that address here.
+**Rule:** a link is made only by the person who is signed in **and** has just confirmed it is them (sudo). A provider's
+account nobody linked gets one answer: "not linked here; sign in another way and link it in your settings". The
+framework's documentation shows linking by verified address; an app where an account matters leaves that out.
+- With registration closed the answer is the same whether an account with that address exists or not, or the way back
+  tells who has one. Test by comparing both answers. With it open, an account is offered only for an address the
+  provider calls verified, so at most the address's owner sees a difference.
+- An identity that belongs to another account is refused, never moved. Mail the owner on linking and on unlinking.
+- Counter-proof: an existing account with the provider's verified address must stay signed out.
+
+### 12.3 The way back is open to everybody
+
+- Log the provider's error text only when **this** browser had started a sign-in; anyone can open the callback with any
+  text. Count requests per network (§1.3a).
+- Keep in the session what the journey was for (sign in, link, confirm), for ten minutes and one use, as an enum: a
+  journey begun to sign in must not end as a link.
+- The app's own second factor is asked for after the provider, as after a password, unless an administrator trusts that
+  provider.
+- With `SESSION_SAME_SITE=strict` the browser comes back without its session: don't let the provider be switched on, and
+  say why.
+- Every tenant with an `APP_URL` of its own needs its own callback address registered at the provider.
+
+### 12.4 Confirming again: `prompt=login` is a wish
+
+Microsoft takes `prompt=login`, but whoever controls the browser can take the parameter out of the address. Check
+`auth_time` in the claims against the moment the journey began, with a small allowance for clocks. Microsoft sends it
+only if the app's registration lists it as an optional claim for ID tokens; say so in the guide. Google and GitHub offer
+only `select_account`, so freshness can't be proven there: where it matters, ask for the second factor too.
+
+### 12.5 The last way in stays, and an agent only closes doors
+
+- Accounts made through a provider have no password. Unlinking and removing a passkey ask "is there another way in?"
+  **under the lock** on the account; without it two removals at once each still see the other way. Switching a provider
+  off can't ask everybody: keep "forgot password" or a link to a first password as the way back. Unlinking ends the
+  other sessions and remembered browsers, as with a passkey (§10).
+- Switching a provider on, or trusting it to replace the second factor, is a loosening: only a person who just confirmed
+  it is them, with an entry in the log. An MCP token may switch a provider **off**, never on. Test both directions with
+  the same token; counter-proof without the rule.
+
 ## Review checklist
 
 - [ ] Every throttle around a slow check uses `attempt` before the check; a parallel test proves it.
@@ -1711,6 +1804,10 @@ the member the session names.
 - [ ] Guessable factors: rate **and** DB-counted ceiling **and** owner notice.
 - [ ] Password: budgets per `email|ip`, per IP over every address, per account over every IP; success clears only
       the first; known devices spared; same answer with and without an account.
+- [ ] A request that names nobody is counted only per network, generously: seven people of one office get through.
+- [ ] Social login (§12): the key holds the issuer (Microsoft `tid` + `oid`, the GitHub server); never linked by email;
+      one answer whether an account exists or not; `auth_time` checked; the last way in decided under the lock; a token
+      switches a provider off, never on.
 - [ ] Codes under 112 bits stored with a salted password hash.
 - [ ] No framework convenience rule beside the app's own guarded check; one path per protected action.
 - [ ] Side paths discard unverified state; conditional writes carry their condition in `WHERE`.
@@ -1721,7 +1818,8 @@ the member the session names.
 - [ ] Secrets, signatures and digests compared in constant time; no `==` on them.
 - [ ] No derived `Debug` on types holding secrets; every writer into a log masks through the same function, map keys
       in secrets too; a 4xx from a tool or job is shown, not reported as a server error.
-- [ ] Generated code escapes values per target language; no URL from a value starts with `//`.
+- [ ] Generated code escapes values per target language; no URL from a value starts with `//`; SQL without parameters
+      uses the connection's `escape` (§4.10).
 - [ ] Public endpoints that log are capped per client and overall, per-client first.
 - [ ] A reader of a block-wise sealed file (STREAM) authenticates the last block in `open`, before it trusts the length; cuts at every remainder around a block boundary tested (§2.4).
 - [ ] `auth.login` only after the last factor on every path; `LoggedIn`/`UserAuthenticated` tested as not dispatched
@@ -1732,7 +1830,7 @@ the member the session names.
       security stamp written in the core (no `cfg`); not only revoked by a listener a build can leave out; strict `<`
       and the build sequence tested.
 - [ ] Every guard of your own sets the framework's `Scopes`, from what the holder may still give, only on success;
-      `token_can` isn't relied on behind no guard (§3.9).
+      `token_can` isn't relied on behind no guard (§3.9). Routes a token reaches check the right **and** the scope.
 - [ ] A second factor of the framework beside your own sign-in: refused at boot and again at every sign-in; the message
       and the guide move the accounts first (§3.10).
 - [ ] Session checks run on `api` too, do nothing without a session, answer `403` as JSON (§3.11).

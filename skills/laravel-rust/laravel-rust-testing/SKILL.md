@@ -88,6 +88,11 @@ The most common failure in our reviews was not a bug in code but a test that sta
   the back-off where only its owner reads it (an in-memory "waiting until" checked before starting), and test it with
   new work arriving while it waits. Counter-proof the reset too: removing the "clear after success" *call* (not the
   helper) must turn a test red.
+- **Code that reads another program's language is tested against that program.** A function that masks the values in SQL
+  passed its hand-written cases and left parts of literals standing (MySQL: double quotes and a backslash; Postgres:
+  dollar quoting, and `\'` with `standard_conforming_strings = off`). Generate random literals from the awkward
+  characters, run each on the real database to learn what it takes as one value, and require that nothing of it is left
+  after masking; fix the seed and print it. Counter-proof: the old function must fail (laravel-rust 0.7.0).
 - **A green mutation is a finding**, usually in the test: does the assertion hit exactly the spot? Does the value
   appear more than once in the output? Does the setup reach the mutated branch at all, or does an early return win?
 - **A case in a test doesn't prove that its branch ran.** A case "changes to a new address" went through "change at
@@ -485,6 +490,8 @@ pub fn count_queries() -> Arc<AtomicUsize> {
   the warm-up step and the counted one. Symptom: the budget is off by one or two in roughly one run of a few hundred,
   green on retry. Call `app.freeze_time()` at the start of the test, and counter-proof with `app.travel(1.minute())`
   before the counted step, which must turn it red. Checked against laravel-rust 0.3.0.
+  A request with a token is such code: `last_used_at` is written at most once a minute, so a run that crosses a minute
+  counts one statement more (8 instead of 7). Counter-proof: 61 seconds between warm-up and count (laravel-rust 0.7.0).
 - **Reload the user between the warm-up and the counted request** (§2.1). The test's instance is stale after the
   warm-up, so middleware that compares against it (remembering the last visited section) writes again in the counted
   step, a query production never runs. Checked against laravel-rust 0.4.0.
@@ -863,6 +870,9 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   assert!(waited, "the request never waited for the row lock");
   ```
 
+  A holder run through `psql` with its output in a pipe can't announce itself: `psql` keeps "HELD" in its buffer until
+  it ends, so a script that waits for the word hangs or goes on too late. Ask `pg_stat_activity` instead.
+
   Wait for exactly what the test needs and assert that it came. A loop "until both requests wait" that ends after its
   time limit without an assertion passes when only one ever waited: measured in about half the runs of a settings
   race, 5 s lost each time and the comment claiming more than the run showed.
@@ -1095,6 +1105,9 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   let (held, answer) = laravel::task::join!(held, calling);
   ```
   Counter-proof: take out **only** the second check, one rule at a time.
+  When the other side changes roles or permissions, let it call the package (`assign_role`, `give_permission`) in its
+  held transaction. The package locks the holder first; a plain `INSERT INTO user_roles` doesn't, so the request never
+  waits there and the test proves nothing (laravel-rust-permissions 0.14).
 - **One connection makes two requests take turns** (`DB_MAX_CONNECTIONS=1`, a database of its own). That hits a window
   between a commit and the next query every time, on every database.
 - **Stage a race between a list and a lock without sleeping.** A job reads a list, then locks each row. Register a
@@ -1205,6 +1218,9 @@ Setup that works with the starter's Vite Plus:
   and fails under load. Put `await act(async () => {})` between the two. To prove the cause, delay that effect in a copy
   (`setTimeout(() => (latest.current = on), 0)`): without the flush the test fails every time at the same line, with it
   it passes. Starving the CPU proves nothing, it only hits the test's own time limit.
+- **happy-dom keeps what a browser changes in a field:** a `<textarea>` there holds CRLF, a browser turns it into LF. A
+  form that compares with the opened value (inertia §3.7) is green in Vitest without shaping that value. Assert the
+  field's own value (`expect(field.value).toBe('a\nb')`) as well as what is sent, and check once in a browser.
 - **A faked `ResizeObserver` must assert `observe`**, or the test stays green when nothing is observed.
 - **Calendars and date pickers:** pin the day with `vi.useFakeTimers({ toFake: ['Date'] })` (or
   `{ shouldAdvanceTime: true }` when the test also waits on debounces) plus `vi.setSystemTime(new Date(2026, 11, 5, 12))`,
@@ -1319,6 +1335,34 @@ Tests are not enough; look at the running app. What makes an E2E check count:
 - **Expected words don't find an untranslated one.** A check that looks for the German words it expects stays green
   while another label on the page is English. Compare the whole list of labels, or read the page's full text in each
   language.
+- **A blank page with status 200 may be the machine, not the app.** *Symptom:* now and then a page stays empty, in
+  runs that share the host with others. *Cause:* Chromium ends its open requests with `net::ERR_NETWORK_CHANGED` when a
+  network interface comes or goes, and every `docker compose up` or `down` on the host makes one; a script that failed
+  to load leaves the page blank. Measured: 5 of 40 page loads blank while networks changed, 0 of 40 in quiet. *Rule:*
+  log failed requests in every script, and run the browser in a network namespace of its own that reaches the app
+  through a Unix socket:
+
+  ```bash
+  # needs socat; $S is a folder of this run
+  socat UNIX-LISTEN:"$S/app.sock",fork TCP:127.0.0.1:"$PORT" & outside=$!
+  trap 'kill "$outside"' EXIT
+  until [[ -S $S/app.sock ]]; do sleep 0.1; done
+  unshare -rn bash -c 'ip link set lo up
+      socat TCP-LISTEN:"$1",bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:"$2" & inside=$!
+      sleep 0.3; shift 2; "$@"; code=$?; kill "$inside"; exit "$code"' _ "$PORT" "$S/app.sock" node e2e.mjs
+  ```
+  ```js
+  page.on('requestfailed', (r) => console.log('FAILED', r.url(), r.failure()?.errorText));
+  ```
+  *Counter-proof:* create and remove a Docker network in a loop while the script runs: failures outside the namespace,
+  none inside. Never retry a blank page silently; without that log line it may be a real bug.
+- **Build the program for the browser after the tests.** `cargo test` builds the binary too, with the dev-dependencies'
+  `testing` feature, into the same place: HTTP calls are then faked and broadcasts go nowhere, and the check blames the
+  app. Run `cargo build` last, or give the check a build directory of its own.
+- **Social login without a real provider.** Feature tests use `social::fake()`; its user has no claims unless
+  `.raw(json!({ "tid": … }))` gives them, and it doesn't check the session's `state`. In the browser let `GITHUB_URL`
+  point to a small stand-in that checks the PKCE verifier, so the real redirect, exchange and callback run
+  (laravel-rust 0.7.0).
 - **Playwright counts as a user gesture.** In Chromium `page.evaluate` and locator waits run with `userGesture: true`,
   so `navigator.userActivation.hasBeenActive` read from the test is always `true`. To prove that audio stays silent
   without activation: set up through `page.request` only, record `hasBeenActive` in an init script, open the page, wait
@@ -1370,6 +1414,8 @@ An MCP endpoint counts as working when a real client connects, not when curl get
   the data are too short (long names without a break, German) and the run proves nothing. A layout fix has several
   parts (hide a column, repeat it under the name on the phone, let a badge break): turn back each one alone; the old
   page red as a whole proves only one of them.
+  The page's `scrollWidth` doesn't show a form that runs off the edge when an ancestor clips it. Type an address of 80
+  characters without a space and compare each field's `getBoundingClientRect().right` with `innerWidth`.
 
 ### 9.3 Passkeys with Chrome's virtual authenticator (CDP)
 
@@ -1384,6 +1430,9 @@ No real devices or accounts: Playwright (`playwright-core` with `/usr/bin/chromi
   (`WebAuthn.setAutomaticPresenceSimulation`), shoot, turn it on and `reload()`: a pending conditional request is not
   released when presence is switched on later. To test the button instead, hide autofill with
   `page.addInitScript(() => { PublicKeyCredential.isConditionalMediationAvailable = async () => false; })`.
+  A check of the **password** needs the same, or the passkey signs in first and the check passes without a password.
+- **Read a switch before you click it** (`aria-checked`): a setting left on by an earlier step is switched off by the
+  click. And move the mouse off a toast before waiting for it to go, it stays as long as the pointer is over it.
 - **Carry the credential with its counter.** Moving a passkey into the next browser (`WebAuthn.addCredential`) with the
   `signCount` of an earlier export is a stale copy; a counter check refuses it as a clone. Export after every use. An
   older export is exactly what proves the clone check.
@@ -1433,6 +1482,9 @@ No real devices or accounts: Playwright (`playwright-core` with `/usr/bin/chromi
       before the change it checks.
 - [ ] The test app pins its Inertia asset version (results don't depend on a `public/build` in the tree); one test
       proves a stale version still gets 409.
+- [ ] E2E scripts log failed requests and run in a network namespace of their own on a shared host; the binary was built
+      after the last `cargo test` (§9).
+- [ ] Form tests assert the field's value and what is sent; overflow measured per field, not only for the page.
 - [ ] Rate-limit tests freeze time; throttles and count limits tested in parallel.
 - [ ] No assertion depends on the host (disk, memory, load); thresholds unit-tested on a built snapshot.
 - [ ] Crowd tests sized by a lowered limit, far below the 30 s handler timeout on one connection; `503` is never an
@@ -1460,7 +1512,7 @@ No real devices or accounts: Playwright (`playwright-core` with `/usr/bin/chromi
 - [ ] Tests that compare calendar days pin the clock with `travel_to`; the day boundary has a test at 00:05 UTC.
 - [ ] Query budget test in its own binary for every new or changed page; every `#[laravel::once]` covered by a case
       that asks twice; the session cleanup lottery is off in the test app; the clock is frozen when the code works
-      once a minute or hour.
+      once a minute or hour, a request with a token included.
 - [ ] Console/job/MCP paths tested with translated output; console commands per language, exit code plus "no panic",
       a run without a terminal.
 - [ ] Gates also green in a fresh clone.

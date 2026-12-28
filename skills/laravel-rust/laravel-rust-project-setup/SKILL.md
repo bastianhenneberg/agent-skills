@@ -290,7 +290,8 @@ and origin kept, unused parts left out) than waited for.
   - Transactions make larger futures (about 20 KB): clippy pedantic's `large_futures` now fires on
     `db::transaction(…).await` and on every function that awaits one. In a library, box the transaction inside the
     public function (`Box::pin(db::transaction(async |_| { … })).await`), so applications that await it aren't asked
-    to box it themselves; in a test, box it there.
+    to box it themselves; in a test, box it there. The step from 0.5 to 0.7 made them larger once more (about 17 KB per
+    transaction), and functions that were just below the limit fire now.
   - The new guard chains (`Authenticate::via::<G>().or_session()`, `.optional()`) only fall back when the guard returns
     `Ok(None)`. A guard that answers a missing credential with an error (for example `401` with
     `WWW-Authenticate: Bearer`) stops there: `.optional()` and `.or_session()` then turn every guest away with that
@@ -355,6 +356,11 @@ and origin kept, unused parts left out) than waited for.
   — in a worktree only, never in a tree others build from. A patch path **inside** the app's directory turns the
   crate into a workspace member that inherits the app's `[workspace.package]`; add it to `[workspace] exclude`.
 - A fresh scaffold has no `with_providers` call in `src/app.rs` yet; package READMEs must say where it goes.
+- **A package's new enum variants vanish behind `_ =>`.** *Symptom:* after raising laravel-rust-authentication the
+  security page and the audit log say nothing of social login. *Cause:* its enums are `#[non_exhaustive]`, so the app's
+  `match` needs a wildcard arm, and the compiler reports no new variant (`Loosening::SocialLoginOn`,
+  `SocialLoginTrusted`). *Rule:* after every raise read the CHANGELOG for new variants and settings, and search the app
+  for each `match` on that enum. *Test:* one per variant that asserts its text; counter-proof without its arm.
 - **When a package moves a label from a key to English**, keep the German under the new key; deleting it with the old
   key leaves the page English. Look at every page that shows the packages' labels after raising them, OAuth's consent
   page included.

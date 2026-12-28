@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-backend
-description: Backend patterns and traps for Laravel for Rust apps beyond the starter skills — i64 ids, one action per operation shared by handler, console and MCP, stale models after query updates, transactions and row locks (rules across rows, get-or-create in someone else's transaction, retried transactions and what the request remembers, MySQL snapshots, index-only locks and lock paths, writes repeated after a lost connection), unique checks, migrations that move or rename data, enum columns with unknown values, input structs (left-out fields, format rules, times from input that overflow, unknown enum values), runtime module switches as typed feature flags, per-user and per-mail language with laravel-rust-localization (cookies, plurals, field labels, background tasks), mail and job timeouts, the context per database, errors whose headers exist only after the response boundary, console commands, WebSockets, and error pages rendered after all middleware. Use when writing handlers, actions, models, migrations, input structs, feature flags, localization, mail, jobs, console commands or fallback routes.
+description: Backend patterns and traps for Laravel for Rust apps beyond the starter skills — i64 ids, one action per operation shared by handler, console and MCP, stale models after query updates, transactions and row locks (rules across rows, get-or-create in someone else's transaction, retried transactions and what the request remembers, saves that start from the locked row, MySQL snapshots, index-only locks and lock paths, writes repeated after a lost connection), unique checks, migrations that move or rename data, enum columns with unknown values, input structs (left-out fields, format rules, times from input that overflow, unknown enum values), runtime module switches as typed feature flags, per-user and per-mail language with laravel-rust-localization (cookies, plurals, field labels, background tasks), mail and job timeouts, the context per database, errors whose headers exist only after the response boundary, console commands, WebSockets, and error pages rendered after all middleware. Use when writing handlers, actions, models, migrations, input structs, feature flags, localization, mail, jobs, console commands or fallback routes.
 ---
 
 # Laravel Rust: backend patterns and traps
@@ -236,7 +236,32 @@ async fn hold_to_change(me: &impl HasPermissions, user: &User) -> laravel::Resul
 ```
 It forgets the holder's permissions, not whether they are a super admin: that comes from the row just read. Cost in one
 application: two queries more per save, one per deletion. Test: take the right away while the request waits for the
-lock; counter-proof without `forget_permissions_of`.
+lock; counter-proof without `forget_permissions_of`. It only goes red where the request read the holder's rights before
+the lock. A path that didn't has nothing to forget, so see the race test red without the call before you rely on it.
+
+**The save starts from the locked row, not from the model the request loaded** (laravel-rust 0.7.0). Symptom: a rename
+puts back an address its owner moved a moment ago, switches an account on again that somebody just switched off, or
+the audit log says the renamer did it. Cause: `hold` read the row anew, but the values and the model are from before the
+lock, and `update!` compares with the model in memory. Rule: make the locked row the model, and take from the request
+only what the caller changed, as `Option`s decided against the row the caller saw; `None` is the held value:
+
+```rust
+let new_name = changes.name.filter(|name| *name != user.name); // against the row read before the lock
+let new_active = changes.is_active.filter(|active| *active != user.is_active);
+
+let held = hold_to_change(me, user).await?;
+*user = held; // the whole row: `update!` and the audit log compare with it
+let name = new_name.unwrap_or_else(|| user.name.clone());
+let is_active = new_active.unwrap_or(user.is_active);
+update!(user { name, is_active }).await?;
+```
+- Taking over only the field under discussion (`user.is_active = held.is_active`) leaves the next one open.
+- "What the caller saw" is the form when it opened, not the start of the request. The server can't know that, so the
+  form sends only what changed (`laravel-rust-inertia` §3.3, §3.7).
+- Test: let the other side change **every** column of the form while the request waits for the lock, then assert the
+  row, the answer and the audit entry's fields and actor. Counter-proofs: without `*user = held`, and one `Option`
+  replaced by the value from before the lock. That race covers only the time from request to lock; the time the form
+  stood open needs a browser test that changes the row after the form has opened.
 
 **Switches in `laravel::feature` have no row to lock before the first one is stored, and are memoized too.** Two changes
 at once then both log the same "before". Write a flag that means nothing first: its row is the lock everybody waits for,
@@ -562,7 +587,8 @@ unticked box or an empty checkbox list — the browser's quirk leaked into the A
 mean "clear") with a doc line "Left out, it stays as it is"; the action resolves it with
 `changes.is_active.unwrap_or(user.is_active)` and runs its checks ("can't deactivate yourself") on that effective
 value. Don't reinterpret `None` in the handler — then "left out" means two things on one endpoint. Make the form say
-what is unticked instead (`laravel-rust-inertia` §3.3). Logs record the effective value after the save, not the
+what was unticked or emptied instead (`false`, `[]`), and on a change nothing the person left alone
+(`laravel-rust-inertia` §3.3). Logs record the effective value after the save, not the
 `None` of the request. Test every way (form, JSON, MCP): left out stays, `false`/`[]` changes, a wrong type is 422.
 In create inputs a default is fine when it is the safe one; say so in the doc line.
 
@@ -628,6 +654,13 @@ ahead), with a message at the field. Where stored rows may predate the bound, ca
 - A flag without a stored value gets its default resolved and **stored** on first check; `feature::all()` does this
   for every registered flag at once, so never call it on guest requests (`laravel-rust-performance` §2.1). Decide
   defaults deliberately. In tests a flag value is memoized for the whole test (`laravel-rust-testing` §2.2).
+- **`feature:purge` without names deletes every stored switch.** Symptom: after a deploy that "cleans up old flags",
+  modules an admin had switched on are off, and settings kept as flags are back at their defaults. Cause: the command
+  is meant for flags computed by a rule; it removes the stored values, and the next check stores the default. Rule: a
+  deploy runs only `feature:purge --except-defined`, which removes flags the code no longer defines. Test with a switch
+  turned away from its default and a row of a flag that no longer exists: afterwards the first is unchanged, the second
+  gone; counter-proof with plain `feature:purge`. A flag of a part this build leaves out isn't defined and goes too
+  (laravel-rust 0.7.0).
 
 ## 6. Mail, jobs and timeouts
 
@@ -1265,6 +1298,9 @@ and the loser's "remove my file, someone else was first" removes the winner's.
       condition; a `FOR SHARE` check reads a column outside every index.
 - [ ] MySQL/MariaDB: every path locks a table's rows by primary key, never one over an index and one by key; what is
       left is run again, and the function's docs say that `at_dispatch` listeners run per attempt.
+- [ ] The locked row becomes the model before `update!`; only what the caller changed comes from the request; the race
+      test changes every column of the form and reads the audit entry (§3.3).
+- [ ] No deploy step runs `feature:purge` without `--except-defined` (§5).
 - [ ] After the lock, memoized permissions are forgotten before the second decision; switches are read only after a
       write that locks (§3.3).
 - [ ] A clean-up in a transaction follows the lock order of the other writers, measured old against new on every driver.
@@ -1280,7 +1316,8 @@ and the loser's "remove my file, someone else was first" removes the winner's.
 - [ ] Enum columns only where removing a variant ships a data migration; otherwise text plus a lenient accessor.
 - [ ] Lists of any length passed to `is_in` by a public function: the 65 535-parameter limit named in `# Errors` or
       chunked, duplicates removed.
-- [ ] Forms send every shown box and list explicitly via `transform`, proven in Vitest (`laravel-rust-inertia` §3.3).
+- [ ] Forms say unticked boxes and emptied lists via `transform`, on a change only what differs from the opened form,
+      proven in Vitest (`laravel-rust-inertia` §3.3).
 - [ ] No `serde(flatten)` on inputs; normalization in the action when not going through `Valid<T>`.
 - [ ] Built-in format rules (`hex_color` and the like) matched to the column and the promised shape; the longest and
       shortest accepted form tested through every caller, none answers 500.

@@ -93,9 +93,8 @@ laravel-rust-wayfinder, laravel-rust-api-tokens and the packages after them (lar
   --current-rustdoc new.json --release-type patch`. Run it for no features, the default features and all features;
   for "all", the baseline gets the features it has (`ui`), not the new one. Check that the new JSON holds the new
   trait impl (`grep -c '"TS"'`), or the comparison proved nothing.
-  Give that `RUSTC_BOOTSTRAP=1` run a build directory of its own (`CARGO_BUILD_BUILD_DIR` too, not only
-  `--target-dir`): build scripts that probe for nightly cache it, and the next stable build in the shared directory fails
-  with "`#![feature]` may not be used on the stable release channel" (seen in `io-extras`, laravel-rust 0.3.0).
+  Give that run a build directory of its own (`CARGO_BUILD_BUILD_DIR` too, not only `--target-dir`): build scripts cache
+  that they found nightly, and the next stable build there fails ("`#![feature]` may not be used").
   Simplest for two local trees, checked against laravel-rust 0.3.0: a `git worktree` of each side, both given a
   feature `pg = ["laravel-rust/database-postgres"]` in `[features]`, then from the new one
   `cargo semver-checks --baseline-root <old> --features pg,<the package's own features>`.
@@ -103,6 +102,8 @@ laravel-rust-wayfinder, laravel-rust-api-tokens and the packages after them (lar
   `RequestGuard::user` take `&mut Request`; the package's guard changed with it, and semver-checks still reported
   235/235 against the release before, as the trait isn't the package's. Name such a change in the Upgrading notes
   yourself.
+- **A public type that loses `Copy` often takes `const` with it:** its consuming `const fn` methods no longer compile as
+  `const`. Both are breaks and belong in the CHANGELOG.
 - **A minor step in 0.x checks nothing:** from 0.4.x to 0.5.0 semver-checks takes the release as a major one and
   skips every lint ("0 checks: 0 pass, 279 skip", then "no semver update required"). Run it again with
   `--release-type patch` to see what the public API really changed; when that is clean, the CHANGELOG's Semver
@@ -288,8 +289,8 @@ laravel-rust = { version = "0.3.0", default-features = false, features = ["datab
 ```
 
 - No `publish = false`, no `homepage`/`documentation` (docs.rs is found by default).
-- Keywords: at most five, lowercase, each **at most 20 characters**. Only crates.io itself checks the length, when
-  the version is published; `cargo package` and `cargo publish --dry-run` let a longer one through.
+- Keywords: only crates.io itself checks their length, when the version is published; `cargo package` and
+  `cargo publish --dry-run` let a longer one through.
 - The framework requirement names the oldest version the package works with; CI's minimum job proves it.
 - A dependency gets a comment saying why the framework doesn't cover it and its license (read it from the crate's own
   Cargo.toml, not from memory), or that it already comes with the framework.
@@ -304,6 +305,7 @@ weekly). Jobs:
 |---|---|
 | **Rust** | Rust from `.github/rust-version`; `cargo fmt --all --check`; `cargo clippy --all-targets --all-features --locked -- -D warnings`; `cargo test --all-features --locked`; `RUSTDOCFLAGS=-D warnings cargo doc --no-deps --all-features --locked`; `cargo package --locked` (doc and package with the driver feature, §1) |
 | **Core alone** | `cargo clippy --all-targets --no-default-features --locked -- -D warnings` and `cargo test --no-default-features --locked`: rule 1 of packages §6. The Core alone job exists only when the package has features; without features the Rust job already is the core alone. |
+| **Default features** | what an app gets that names no feature: `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked` and `cargo package --locked` with the driver feature alone. Only when `default` isn't empty; the other jobs don't cover it |
 | **laravel-rust minimum** | `cargo update -p laravel-rust --precise <minimum from Cargo.toml>`, then clippy and tests |
 | **Rust (stable)** | clippy and tests on the newest stable, `continue-on-error`, a warning instead of red |
 | **MSRV** | `cargo check --all-targets --all-features --locked` on `rust-version` |
@@ -317,12 +319,12 @@ database (localization) needs none. `rust-version.yml` proposes the newest stabl
 `laravel-rust-project-setup` §4), against a Postgres of its own (data on `--tmpfs`, `laravel-rust-testing` §5).
 Put the spelling check and cargo-shear at its start, with the version `ci.yml` names. Before a release is handed to
 review, also run what it still leaves out (cargo-deny, the frontend's `npm ci`/`audit`/`types:check`/`check`/`test`,
-MSRV, laravel-rust minimum). A job that only GitHub ran turned red after the review three times (shear, spelling twice).
+MSRV, laravel-rust minimum).
 **The reviewer compares the run with `ci.yml`.** Symptom: the full local run is green, the push is red in "American
 spelling". Cause: the verdict rested on `rust-like-ci.sh`, which left that step out. Rule: list the steps of
 `.github/workflows/ci.yml`, run each one the script leaves out, and name in the verdict what ran. In the starter,
 `like-ci.sh` without arguments leaves out `rust-features`; run it as well. Publish only once the hosted CI is green in
-every job on exactly the release commit; that rule caught the spelling mistake before the crate went out.
+every job on exactly the release commit.
 Before raising `.github/rust-version`, lint every package with the new Rust (`laravel-rust-project-setup` §4).
 
 ### README outline
@@ -381,11 +383,9 @@ file there (a frame that only another frame includes, such as an `account.rs` th
 pattern`). Run the pinned shear after every change to that list; `scripts/rust-like-ci.sh` doesn't run it. A test (`tests/readme.rs`)
 compares each README block with the framed copy minus its hidden lines, so they can't drift. A translated README is
 compared without comments. Fences indented in a list are found too, or such an example quietly stops being compiled. Every file a
-doctest holder pulls in with `include_str!` (a translated `README.de.md`, `docs/…`) is in `include` too: `cfg(doctest)`
-only applies under `rustdoc --test`, so `cargo package` and docs.rs build without it and nothing notices, but
-`cargo test --doc` on the published crate stops with `couldn't read src/../README.de.md` (laravel-rust-audit 0.10.0,
-found before the publish). Check it the way a packager would: unpack the `.crate` and run `cargo test --doc
---all-features` in it.
+doctest holder pulls in with `include_str!` (a translated `README.de.md`, `docs/…`) is in `include` too:
+`cargo package` and docs.rs build without it and notice nothing, but `cargo test --doc` on the published crate fails.
+Run it with `--all-features` in the unpacked `.crate` (§2).
 
 ### Versions and changelog
 
@@ -461,8 +461,25 @@ found before the publish). Check it the way a packager would: unpack the `.crate
    the review. To reword afterwards: `git rebase --exec` with a script that runs `git commit --amend -F <new message>`
    for each commit; `git diff <old HEAD> HEAD` must be empty. The hashes are new, so the full run and the review's
    sha256 are too.
-2. `cargo package --locked` and `cargo publish --dry-run` (with the driver feature); read the file list. Check every
-   keyword by hand for at most 20 characters: the dry run doesn't, and crates.io refuses the publish.
+2. `cargo package --locked` and `cargo publish --dry-run` (with the driver feature); read the file list.
+   **Pack exactly as you publish, and before main is pushed.** Symptom: every CI job, the full run and the review are
+   green, and the publish stops in `cargo package`; main is pushed and has no tag. Cause: the crate's `default` had
+   `passkeys` without `ui`, a set nobody had built: CI ran all features and none, the reviewer packed with `ui`. Rule:
+   the reviewer packs with the default features and builds the library with every combination:
+   ```bash
+   F=(passkeys ui typescript mcp testing); red=0
+   for ((b = 0; b < 1 << ${#F[@]}; b++)); do
+       s=laravel-rust/database-postgres
+       for i in "${!F[@]}"; do ((b >> i & 1)) && s+=",${F[i]}"; done
+       cargo clippy --lib --locked --quiet --no-default-features --features "$s" -- -D warnings ||
+           { echo "red: $s"; red=1; }
+   done
+   exit $red
+   ```
+   `--lib`, because the dev-dependencies of the tests switch `testing` on and hide the gap.
+   Counter-proof: both checks go red on the commit before the fix. When it happens after the push: never rewrite main,
+   put the fix on top and keep the version, since nothing was released under it; the new hash needs its own full run,
+   review and sha256 (laravel-rust-authentication 0.23.0).
 3. Publish in dependency order (a package before the packages that depend on it); the registry token is set only for
    that one command, never written to a file, a log or the shell history. An agent doesn't read the token itself: a
    small script fetches it from the secret store and hands it to `cargo publish` as `CARGO_REGISTRY_TOKEN`, so it
@@ -567,10 +584,6 @@ Everything else (layout, lints, README outline, CHANGELOG, semver, reviews) is a
 
 ## Typical mistakes
 
-- Unanchored `include` patterns → `cargo package` trips over `node_modules/*/README.md`.
-- `cargo clippy -p <pkg>` fails deep in `laravel-rust-database`: not your bug, lint the workspace (the app brings the DB driver).
-- `cargo doc`/`cargo package` without the driver feature → fails in `laravel-rust-database`.
-- Framework minor bumped in the package, version only as a patch release → apps get two framework versions.
 - A companion file with its own version (`package.json` of the tooling, a lock, a manifest) left behind at the
   release → the package says two versions. Raise it in the release commit and keep a test that compares it with
   `CARGO_PKG_VERSION`.
@@ -580,7 +593,6 @@ Everything else (layout, lints, README outline, CHANGELOG, semver, reviews) is a
 - A workaround for a framework gap spread over the code → nobody knows when it can go. Keep such code in one place
   (`src/framework_gaps.rs` or a module of that name) with the issue it waits for and the condition to remove it, and
   look at it with every framework release.
-- A package repository with its own CI shape, lint set or README order → whoever knows one package no longer knows all.
 - A `const fn` check that panics (path, name, format) behind a macro the package's users call: in a `const` item it
   fails the build, but `let x = the_macro![…]` only panics when it runs. Put the macro's expression in `const { … }`
   (inline const, Rust 1.79), so every form is checked at compile time; for a patch release that only moves
@@ -595,10 +607,8 @@ Everything else (layout, lints, README outline, CHANGELOG, semver, reviews) is a
   passes as well, and mutants in the check survive. Downcast the payload (`&str`, then `String`) and compare the
   message; test the accepted edge cases too (`.a`, `..x`, a name exactly as long as a prefix, an input shorter than
   it). Prefer `split_at_checked` over hand-written length checks in `const fn` parsers: no index can go wrong.
-- A field added to an exported TypeScript type of the package's pages (`interface McpToken { every_area: boolean }`)
-  as required in a patch → an app whose own tests or pages build that type fails `types:check` after `<pkg>:ui`;
-  `cargo semver-checks` doesn't see TypeScript. In a patch a new prop is optional (`every_area?: boolean`) and the page
-  treats a missing one as before; check the app's `types:check` after `<pkg>:ui` before releasing.
+- A required field added to an exported TypeScript type of the pages in a patch → an app that builds that type fails
+  `types:check` after `<pkg>:ui`. In a patch a new prop is optional and the page treats a missing one as before.
 - An optional dependency left behind by a rebuild (a feature used to need it, now a dependency always there brings it)
   → nothing fails. `cargo shear --deny-warnings` names it (`misplaced_optional_dependency`); run it after every change
   of the features, not only in CI.
@@ -661,10 +671,6 @@ Everything else (layout, lints, README outline, CHANGELOG, semver, reviews) is a
 - A new variant of an enum the package stores or serializes → the release before it can't read rows the new one
   wrote, so an app's rollback ends with the first such row. Say so in the Upgrading notes, or ship the reading side
   one release ahead (`laravel-rust-backend` §3.6).
-- A lockfile raise of laravel-rust-wayfinder, even a patch, that leaves the package's checked-in
-  `resources/js/wayfinder` alone → the test comparing them fails with "out of date: run `wayfinder:generate`"
-  (0.4.1 changed the generated `build` in `index.ts` to encode a leading `//`). Regenerate them with the package's
-  bless switch in the same commit as the lockfile.
 - Vendored framework skills refreshed file by file, or only the `SKILL.md`s → stale scripts stay (`docs-path.sh` beside
   laravel-rust 0.4.0's `docs-path.mjs`). Replace each framework skill folder whole from the framework's tag and check
   `diff -r` is empty; leave third-party skills (`skills-lock.json`) alone. `docs-path.mjs` prints with `console`, so
@@ -685,6 +691,7 @@ Everything else (layout, lints, README outline, CHANGELOG, semver, reviews) is a
 - [ ] package.json (with a UI, or Wayfinder's runtime) private, only for the checks; `npm audit` clean; its version
       follows the crate's, kept by a test.
 - [ ] Full run of every job, with the tests per feature, on the release commit itself (§3 Releasing).
+- [ ] Packed with the default features, and the library built with every feature combination, before main is pushed.
 - [ ] Before the publish: the starter (or the target app) built and tested against the exact release hashes.
 - [ ] Packages with pages: tested in the app together with the versions they are released with (shared props included).
 - [ ] The reviewer's own sha256 of the final commit equals the builder's; since the reviewed commit only `source` and
