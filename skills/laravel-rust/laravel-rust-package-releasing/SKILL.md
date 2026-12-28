@@ -84,15 +84,9 @@ Learnings from laravel-rust-permissions, laravel-rust-mcp-access, laravel-rust-d
 laravel-rust-wayfinder, laravel-rust-api-tokens and the packages after them (laravel-rust 0.1.4 to 0.3.0):
 
 - **`cargo semver-checks` with a database driver:** it builds the crate inside a generated probe crate and can't pass
-  a dependency's feature (`--features laravel-rust/database-postgres` is refused: "not allowed to contain slashes"),
-  and without a driver `laravel-rust-database` doesn't compile. Compare two scratch copies instead: the published
-  version from the registry (`~/.cargo/registry/src/*/<crate>-<old>`, its `Cargo.toml` normalized as
-  `[dependencies.laravel-rust]`) and the files of the release commit (`git ls-files`), both with the same driver
-  added to their `laravel-rust` dependency, then
-  `cargo semver-checks --baseline-root <old> --manifest-path <new>/Cargo.toml`, once with `--all-features` and once
-  with `--default-features`. "no semver update required" is what a patch release needs; it doesn't see a changed
-  `Debug` output or wording, which the CHANGELOG states.
-  Simpler, and the only way when the new version has a feature the old one lacks: let semver-checks read rustdoc JSON.
+  a dependency's feature (`--features laravel-rust/database-postgres` is refused), and without a driver
+  `laravel-rust-database` doesn't compile. Let it read rustdoc JSON instead. It doesn't see a changed `Debug` output or
+  wording, which the CHANGELOG states.
   A throwaway crate per side depends on the package (`version = "=<old>"` or `path = "<clone>"`, the feature set to
   compare) plus `laravel-rust` with the driver; in it `RUSTC_BOOTSTRAP=1 cargo rustdoc -p <crate> --lib -- -Z
   unstable-options --output-format json`, then `cargo semver-checks check-release --baseline-rustdoc old.json
@@ -167,8 +161,14 @@ laravel-rust-wayfinder, laravel-rust-api-tokens and the packages after them (lar
   crate graph" and builds the old version. Run `cargo update -p <crate>` and check `cargo tree -i <crate>` shows the
   path before taking any result as evidence for the new version. Code that only builds
   against an unpublished package never goes into a tree others build from.
-  With several clones side by side, keep the patch out of the repositories: `[patch.crates-io]` in `.cargo/config.toml`
-  of the folder above them. Take the file away before you pack or hash a crate (Typical mistakes).
+  **Keep the patch out of the repositories:** `[patch.crates-io]` goes into `.cargo/config.toml` of the folder **above**
+  the clones. `cargo shear`, `cargo deny` and containers that mount that folder see it too, which `--config` doesn't
+  reach. Don't change the file during a `--locked` run, and take it away before you pack or hash a crate (Typical
+  mistakes). Check that shared crates are there once (`grep -c 'name = "laravel-rust-support"' Cargo.lock` → 1): two
+  versions are two `Text` types, and the package alone doesn't show it.
+  After each publish delete that crate's line, run `cargo fetch` (`cargo update -p` answers "did not match any
+  packages") and compare `src/`, `resources/` and `lang/` of the published crate with the clone you tested. Once the
+  published one was newer than the clone, and only this showed it.
 - **A patch that adds or changes a migration:** prove it on a real app, not only in the package's tests. Build the
   app twice (its Cargo.lock from crates.io = old, `[patch.crates-io]` on the release commit = new, `cargo update -p`
   each; check the binaries differ, e.g. `grep -c -a '<new SQL>'`) with every driver the framework offers. Per driver:
@@ -315,11 +315,11 @@ Tests that need a database bring a Postgres service in every job that runs them
 database (localization) needs none. `rust-version.yml` proposes the newest stable once a week as a pull request.
 `scripts/rust-like-ci.sh` runs the Rust job's steps locally with the pinned version (rustup on `rust:1`,
 `laravel-rust-project-setup` §4), against a Postgres of its own (data on `--tmpfs`, `laravel-rust-testing` §5).
-It runs nothing else: before a release is handed to review, also run what the other jobs call, each in CI's version
-(spelling, cargo-shear, cargo-deny, the frontend's `npm ci`/`audit`/`types:check`/`check`/`test`, MSRV, laravel-rust
-minimum). A job that only GitHub ran turned red after the review three times (shear, spelling twice).
+Put the spelling check and cargo-shear at its start, with the version `ci.yml` names. Before a release is handed to
+review, also run what it still leaves out (cargo-deny, the frontend's `npm ci`/`audit`/`types:check`/`check`/`test`,
+MSRV, laravel-rust minimum). A job that only GitHub ran turned red after the review three times (shear, spelling twice).
 **The reviewer compares the run with `ci.yml`.** Symptom: the full local run is green, the push is red in "American
-spelling". Cause: the verdict rested on `rust-like-ci.sh`, which runs the cargo steps only. Rule: list the steps of
+spelling". Cause: the verdict rested on `rust-like-ci.sh`, which left that step out. Rule: list the steps of
 `.github/workflows/ci.yml`, run each one the script leaves out, and name in the verdict what ran. In the starter,
 `like-ci.sh` without arguments leaves out `rust-features`; run it as well. Publish only once the hosted CI is green in
 every job on exactly the release commit; that rule caught the spelling mistake before the crate went out.
@@ -444,7 +444,8 @@ found before the publish). Check it the way a packager would: unpack the `.crate
    `https://crates.io/api/v1/crates/<name>/owners` against the owners of `laravel-rust`, and whether the commit in
    the `.crate`'s `.cargo_vcs_info.json` exists in the named repository (`gh api repos/<repo>/commits/<sha>`).
 1. The release commit passed the full run of **every** job, with the tests per feature, on exactly this commit (a
-   commit after the run needs a new one); it is green in CI, and the package and the app that uses it passed one review together (§2). For
+   commit after the run needs a new one, except the lock commit in 3); it is green in CI, and the package and the app
+   that uses it passed one review together (§2). For
    every release after the first, `cargo semver-checks` against the published version agrees with the version number
    (§2).
    **Before any publish, prove the exact release commits in the starter app** (or the app the package is made for):
@@ -474,7 +475,9 @@ found before the publish). Check it the way a packager would: unpack the `.crate
    `checksum`**. Cause: the lock was resolved while the sibling came as a path through `[patch.crates-io]`; such a
    path entry doesn't pass `--locked`, not even once the sibling is on crates.io. Rule: after publishing the sibling,
    `cargo update -p laravel-rust-<sibling>`; the lock diff is only `source` and `checksum`, and the checksum equals
-   the one crates.io names (`https://crates.io/api/v1/crates/<sibling>/<version>`). Start from the lock the tests
+   the one crates.io names (`https://crates.io/api/v1/crates/<sibling>/<version>`). (When the sibling's release hash is
+   fixed, its sha256 can go in before it is out; a new hash of the sibling then needs a new one.) Start from the lock
+   the tests
    ran with (the one resolved with the patch), not from an older one in the history: resolved anew from an older
    lock, cargo keeps that lock's versions of third-party crates, and the published package was never tested with
    them (seen with laravel-rust 0.3: 16 crates one patch version below the tested lock). When `cargo update -p` doesn't
@@ -485,6 +488,10 @@ found before the publish). Check it the way a packager would: unpack the `.crate
    In a chain of packages each gets its own lock commit right before its release, and `git diff --stat <reviewed> HEAD`
    shows only `Cargo.lock`. The reviewer packs that commit themselves in a fresh clone and compares the sha256 with the
    builder's; one that only repeats the builder's number proves nothing.
+   **The lock commit needs no second full local run** when all of this holds: the diff to the fully tested commit is
+   only `source` and `checksum` of siblings, their published content is what was tested, and on the lock commit, without
+   any patch, `cargo deny`, MSRV, `cargo package --locked`, the doctests in the unpacked `.crate` and the tests on one
+   database are green. The hosted CI must still be green in every job on it. Any other changed line needs the full run.
    To put the lock commit between the change and the release without `-i`: `git checkout --detach <change>`,
    `git cherry-pick <lock> <release>`, `git branch -f main HEAD`; `git diff <old head> HEAD` must show only the lock.
    **Dev-dependencies count for the order too:** `cargo package` resolves them, so a package that needs a sibling only
@@ -495,6 +502,11 @@ found before the publish). Check it the way a packager would: unpack the `.crate
    the edit and the commit. Rule: after raising the version, run
    `cargo metadata --format-version 1 > /dev/null` (or any build) and commit the one-line lock diff in the release
    commit; `git status` before the commit shows it.
+   **In a workspace publish by name:** `cargo publish -p <crate>`, never `--workspace`. Symptom: the sha256 differs from
+   the review's, and `--locked` fails inside the crate. Cause: an unchanged macro crate, long published, was packed
+   along, and the lock in the main crate then carries its local checksum.
+   **A `git bundle` made with `origin/main..HEAD` names `HEAD`, not `main`:** look with `git bundle list-heads`, fetch
+   that ref, and compare the hash; a failed fetch leaves the old state in place.
 4. Tag `vX.Y.Z` and push the tag only after `cargo publish` succeeded: a tag pushed first stays on a version that
    was never released when the publish fails.
 5. Check the crates.io page (README, metadata, links) and that docs.rs built the version.
@@ -583,12 +595,6 @@ Everything else (layout, lints, README outline, CHANGELOG, semver, reviews) is a
   passes as well, and mutants in the check survive. Downcast the payload (`&str`, then `String`) and compare the
   message; test the accepted edge cases too (`.a`, `..x`, a name exactly as long as a prefix, an input shorter than
   it). Prefer `split_at_checked` over hand-written length checks in `const fn` parsers: no index can go wrong.
-- A feature test that calls `.header` twice to send a duplicate → the second replaces the first; test duplicates on a
-  `HeaderMap` (§1).
-- A crate name checked only at `cargo publish` → the repository, commands and texts carry a name that is taken.
-- A crate taken for "official" because its `repository` points at the framework → check its owners and its
-  `.cargo_vcs_info.json` commit first; the framework's own part may still be an open pull request.
-- A keyword longer than 20 characters → the dry run passes, the real publish fails at crates.io.
 - A field added to an exported TypeScript type of the package's pages (`interface McpToken { every_area: boolean }`)
   as required in a patch → an app whose own tests or pages build that type fails `types:check` after `<pkg>:ui`;
   `cargo semver-checks` doesn't see TypeScript. In a patch a new prop is optional (`every_area?: boolean`) and the page
@@ -599,15 +605,12 @@ Everything else (layout, lints, README outline, CHANGELOG, semver, reviews) is a
 - Trusting `cargo semver-checks` for a changed type of a `pub` field (`Option<bool>` → an enum), a parameter or a return
   value (`&T` → `Option<&T>`) → it has no lint for that and reports "no semver update required"; such a change is
   breaking all the same (new minor in 0.x).
-- Teaching an existing derive to accept a type it refused (a `Timestamp` field described as `string`) by rewriting
-  the field's type by name → a type of the app's own by that name that worked before breaks. Autoref/autoderef
-  specialization (pick the old path when the type has the trait, the new one otherwise) closes that hole but opens
-  others the compiler checks before any method is chosen: every type the expansion names must be well-formed
-  (`Wrapper<String>` fails the app's `T: Copy`), tuples can't hold an unsized alias, and a blanket trait method of
-  the same name in the app's scope wins the lookup. Two reviews found four breaks; `cargo semver-checks` sees none of
-  them. In a patch, leave such a derive as it is and point to the attribute macro the type can carry instead (a
-  type of its own with `#[typescript]`); take the change only into a minor, with trybuild `pass` cases against the
-  published version (laravel-rust 0.3.0, ts-rs 12).
+- Teaching an existing derive to accept a type it refused (a `Timestamp` field described as `string`) in a patch → every
+  way breaks somebody: rewriting the field's type by name hits an app's own type of that name, and autoref
+  specialization fails on `Wrapper<String>`, unsized aliases and a trait method of the same name in scope (two reviews
+  found four breaks; `cargo semver-checks` sees none). In a patch leave the derive and point to the attribute macro the
+  type can carry (`#[typescript]`); change it only in a minor, with trybuild `pass` cases against the published version
+  (laravel-rust 0.3.0, ts-rs 12).
 - A 0.x **minor** of a package that registers through `inventory`/`linkme` (wayfinder's pages, menus, permission
   catalogs), released alone → Cargo can't unify it with the `0.y` the dependent packages ask for, the graph holds
   two copies with two registers, and the app's command reads only one: every page of the dependent packages vanishes
@@ -622,10 +625,12 @@ Everything else (layout, lints, README outline, CHANGELOG, semver, reviews) is a
 - Raising `package-lock.json` with an old npm → 11.6.2 dropped the `libc` fields of all optional packages (28 → 0), and
   `npm ci` may then pick the wrong binary. Use a current one, `npx npm@latest install --package-lock-only`, and count
   `"libc"` in the file before and after.
-- Hashing a `.crate` in a clone that lies below a folder with `.cargo/config.toml` holding `[patch.crates-io]` → cargo
-  reads every config up the path, so `cargo package` resolves with the patch, rewrites the lock it packs
-  (`[[patch.unused]]` or a path entry) and the sha256 differs from a clean clone's and from crates.io's. Hash only in
-  fresh clones under a path with no such config (no `.cargo/config.toml` in any parent folder), two of them, and compare.
+- Hashing a `.crate` in a clone below a folder whose `.cargo/config.toml` holds `[patch.crates-io]` → `cargo package`
+  resolves with the patch, rewrites the lock it packs, and the sha256 differs from crates.io's. Hash only in fresh
+  clones with no such config in any parent folder, two of them, and compare.
+- A `[[patch.unused]]` entry left in `Cargo.lock` by such a patch → `cargo deny` fails, though every test is green.
+  Before the release commit run `cargo update -w` without the patch, and `grep -c 'patch.unused' Cargo.lock` must print
+  0.
 - A public handler (`roles::edit`) that gains an extractor in a patch, `Request` for something the page now shows →
   a router takes any arity, so apps that mount the package's routes notice nothing, but an app that calls the handler
   itself no longer compiles: that is a break, as the CHANGELOG already calls it for other handlers. `cargo
@@ -641,20 +646,15 @@ Everything else (layout, lints, README outline, CHANGELOG, semver, reviews) is a
   its tests check what it must **not** match (`/_devtoolsx`, `/_devtools_reports/{report}`) next to what it must
   (laravel-rust-monitor 0.10.1).
 - A CI check that reads its exceptions file as code → a pull request that changes only that file switches the job
-  off or runs code in it. Seen in the spelling check of every package: a value pasted into the perl source
-  (`s/$word//gi`) ran `word o/system("touch PWNED")/e;#` and let `word colour\E|.*` take out everything; `skip` read as
-  a git pathspec turned off the check with an empty value, `src` or `*`; a failing `git grep` or perl counted as
-  "nothing found". Each time the job stayed green. Rules: the exceptions file is data. Values reach a program through
-  the environment (`WORD=$w perl -pe 's/(?<![\w-])\Q$ENV{WORD}\E(?![\w-])//gi'`), never into its source; `skip` takes
-  only an existing file (`-f`) as `:(exclude,literal)`; `word` only one whole word that itself is a finding; anything
-  else stops with exit code 2 (empty lines and `#` comments are skipped on purpose). The check fails closed: `git grep`
-  0 (found) → take out the excused words, a rest → 1; 1 (clean) → 0; anything else → 2; a failed perl → 2. Probe
-  each form of exception with an attack (code, a regex break-out, an empty value such as `skip` alone, a folder, a
-  glob, part of a word): expected is exit 2 and no side effect. Copy the shared `scripts/check-spelling.sh` from the
-  newest package (laravel-rust-monitor) instead of writing one; a package's own spellings go into
-  `scripts/spelling-exceptions`, one `skip <file>` or `word <word>` per line with its reason above it
-  (laravel-rust 0.3.0).
-
+  off or runs code in it. Seen in the spelling check: a value pasted into the perl source ran `system(..)`, `skip` as a
+  git pathspec turned the check off with an empty value, `src` or `*`, and a failing `git grep` counted as "nothing
+  found". Rules: exceptions are data and reach a program through the environment
+  (`WORD=$w perl -pe 's/(?<![\w-])\Q$ENV{WORD}\E(?![\w-])//gi'`), never its source; `skip` takes only an existing
+  file as `:(exclude,literal)`, `word` only one whole word that is itself a finding; anything else, and any exit code
+  of `git grep` but 0 and 1, ends with 2. Probe each form with an attack (code, a regex break-out, an empty value, a
+  folder, a glob, part of a word): exit 2 and no side effect. Copy the shared `scripts/check-spelling.sh` from the
+  newest package instead of writing one; a package's own spellings go into `scripts/spelling-exceptions`, one per line
+  (`skip <file>`, `word <word>`) with its reason above it (laravel-rust 0.3.0).
 - A doc example that calls `laravel::now()` → it compiles and panics when run: the clock needs an application.
   Parse a fixed timestamp instead, and run `cargo test --doc` after every change to an example; clippy and
   `cargo doc` don't run examples (laravel-rust 0.5.0).
@@ -687,7 +687,8 @@ Everything else (layout, lints, README outline, CHANGELOG, semver, reviews) is a
 - [ ] Full run of every job, with the tests per feature, on the release commit itself (§3 Releasing).
 - [ ] Before the publish: the starter (or the target app) built and tested against the exact release hashes.
 - [ ] Packages with pages: tested in the app together with the versions they are released with (shared props included).
-- [ ] The reviewer's own sha256 of the final commit equals the builder's; since the reviewed commit only `Cargo.lock`.
+- [ ] The reviewer's own sha256 of the final commit equals the builder's; since the reviewed commit only `source` and
+      `checksum` in `Cargo.lock`, no `[[patch.unused]]`; a workspace crate published with `-p`.
 - [ ] Commit messages since the last tag in English; after rewording, the diff to the old HEAD is empty.
 - [ ] The app ran `<pkg>:ui` for every raised package with pages, patches included.
 - [ ] No dead `pub` item; framework workarounds in one place, each with the condition to remove it.

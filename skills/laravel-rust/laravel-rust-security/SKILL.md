@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-security
-description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, lockout, credential stuffing), second-factor and recovery-code storage, one check per path (side paths, field listeners, security stamps, ending sessions and remembered browsers, one lock order, the log in the change's transaction, listeners that must not decide whether a guess counts), untrusted request data (host/IP fallbacks, values that follow the host, on-demand certificate gates, derived database connections, DNS answers), tenant and provisioning database roles, child process environments and restoring a dump as the app's role, routes hidden like an unknown path, secrets in logs, `Debug` and error texts, translations every guest can read, constant-time comparison, code a package generates, admin/MCP tools that change accounts, agents that call without a token, MCP endpoints for signed callers, look-alike names, uploads, downloads of personal data, security headers and a strict nonce CSP, passkeys, Reverb channels. Use when building or reviewing sign-in, registration, reset, 2FA, rate limits, access gates, API tokens and OAuth grants, account-changing admin or MCP tools, tenant provisioning, response headers/CSP, real-time channels, or anything that logs request or mail data.
+description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, lockout, credential stuffing), second-factor and recovery-code storage, one check per path (side paths, field listeners, security stamps, ending sessions and remembered browsers, one lock order, the log in the change's transaction, listeners that must not decide whether a guess counts, rights the framework reads from a missing value, its own second factor beside yours, session checks on `api` routes), untrusted request data (host/IP fallbacks, values that follow the host, on-demand certificate gates, derived database connections, DNS answers), tenant and provisioning database roles, child process environments and restoring a dump as the app's role, routes hidden like an unknown path, secrets in logs, `Debug` and error texts, translations every guest can read, constant-time comparison, code a package generates, admin/MCP tools that change accounts, agents that call without a token, MCP endpoints for signed callers, look-alike names, uploads, downloads of personal data, security headers and a strict nonce CSP, passkeys, Reverb channels. Use when building or reviewing sign-in, registration, reset, 2FA, rate limits, access gates, API tokens and OAuth grants, account-changing admin or MCP tools, tenant provisioning, response headers/CSP, real-time channels, or anything that logs request or mail data.
 ---
 
 # Laravel Rust: security traps
@@ -297,6 +297,9 @@ password change).
   does), then in the full build expect 401 for the token and `invalid_grant` for the refresh; counter-proof with
   `tokens_valid_since` returning `None` turns both red.
 
+- Read what can be revoked (a token, a session) from the write server: `ApiToken::query().use_write_connection()`. From
+  a read replica a revocation counts only once the replica has caught up (laravel-rust-api-tokens 0.11).
+
 (laravel-rust 0.3.0, laravel-rust-api-tokens 0.5.1, laravel-rust-oauth 0.4.1.)
 
 ### 3.8 `Auth::login` tells the app's listeners — call it only once every factor is through
@@ -312,6 +315,93 @@ user verification). Confirming the password for sudo is no sign-in: don't call `
 `event::fake()`: after the first step plus a follow-up request `assert_not_dispatched::<LoggedIn<User>>()` and
 `UserAuthenticated`, after the factor `assert_dispatched`; counter-proof with `auth.login` moved before the challenge.
 (laravel-rust 0.4.0.)
+
+### 3.9 A permission the framework reads from a missing value: your own guard has to set it
+
+**Symptom:** after the upgrade to laravel-rust 0.6 or later a read-only token passes `RequireScopes` on a route, and
+`user.token_can("posts:write")` in a policy says yes to it.
+**Cause:** the framework reads what a credential may do from `laravel::auth::Scopes` in the request's extensions. A
+`RequestGuard` that inserts none counts as "every scope": right for a session, wrong for a limited token. Nothing fails
+to compile, and the package's own checks stay green, because they ask the token.
+**Rule:** wherever a missing value means "allowed", every guard of your own sets the value, and only when it lets
+somebody in. Take the abilities *after* the check of what the holder may still give, not the stored ones, or the token
+may do more than its holder:
+
+```rust
+async fn user(&self, request: &mut Request) -> laravel::Result<Option<U>> {
+    match authenticate::<U>(request).await? {
+        // `token.abilities`: what the holder may still give, not what was stored.
+        Ok(Authentication { token, holder }) => {
+            request.extensions_mut().insert(Scopes::from_iter(token.abilities.0));
+            Ok(Some(holder))
+        }
+        // Nobody found: insert nothing and let the next guard decide.
+        Err(Rejection::Missing) => Ok(None),
+        Err(rejection) => Err(rejection.into_error()),
+    }
+}
+```
+
+- **An endpoint that checks its callers itself has no such value either** (an MCP endpoint, a webhook for agents):
+  behind no guard `token_can` is always `true`, so a policy shared by a route and a tool is strict in the route and open
+  in the tool. Ask the token there (`McpRequest::token()`, `CurrentCaller::Token(token)` with `can`), and say so in the
+  guide.
+- At every framework upgrade search the release for new checks that fall back to "allowed", and list your guards and
+  entrances against them.
+
+**Test:** a token without the ability is refused by `RequireScopes` and by `token_can`, one with it passes both, and one
+whose holder lost the right is refused. Counter-proofs: without the insert, and with the stored abilities; each must go
+red (laravel-rust 0.7.0, laravel-rust-api-tokens 0.11).
+
+### 3.10 The framework's own second factor beside yours: refuse to start, and stop at sign-in
+
+**Symptom:** an application with the framework's second factor (0.6: a field `two_factor` on the user type) takes in a
+package or a flow of its own for signing in. Everyone enrolled there comes in with the password alone.
+**Cause:** only `Auth::attempt` and `.with_two_factor()` ask for the framework's code; `auth.login(&user)` never does.
+Two systems for one factor don't know each other.
+**Rule:**
+- Refuse to start while `U::TWO_FACTOR_FIELD.is_some()`, and name the field.
+- That isn't enough: a user type that implements `Authenticatable` by hand can return data from `two_factor()` without
+  naming the field. Ask `user.two_factor().is_some()` again at **every** place that signs somebody in, the return by a
+  remember cookie included (before the cookie is renewed), and stop there. It costs no query.
+- **The message says the safe step first.** "Take the field off and move the accounts" invites the dangerous half: the
+  application starts again, and the accounts have no second factor. Write "First move the accounts …; only then take
+  the field off."
+- The guide's order: a migration that moves the accounts and the removed field in **one** release; stop the old release;
+  run `migrate`; only then take requests. Leave the column until a later release. Carry over the last used time step, or
+  a code already spent works a second time.
+- Warn of the framework's other ways past yours: its recipe for mobile apps (`auth.validate`, then
+  `PersonalAccessToken::create`) makes a token without the second factor, lock or expiry; `Auth::confirm_password` asks
+  for the password alone.
+
+**Test:** enroll an account through the framework's own routes, then try password, link, mail code, passkey and remember
+cookie: nobody comes in; before the enrollment each way worked (the positive control). Run the migration and sign in
+with the next code; the spent one is refused (laravel-rust 0.7.0, laravel-rust-authentication 0.22).
+
+### 3.11 A session check on `web` doesn't run on `api` routes that take the session
+
+**Symptom:** an application calls `middleware.stateful_api()` (laravel-rust 0.6) so that its frontend's session works on
+`api` routes. A session that is too old, of a locked account, or without the second factor it must have is refused on
+`web` and still works on `api`.
+**Cause:** `stateful_api()` runs only the cookie, session and CSRF middleware there, not what you or a package appended
+to `web`.
+**Rule:** append every check of a session to both groups, and tell it which group it is in:
+
+```rust
+app.middleware().web(|web| web.append(RequireSecondFactor::on(RouteGroup::Web)));
+app.middleware().api(|api| api.append(RequireSecondFactor::on(RouteGroup::Api)));
+
+// first line of the check: a request with a token has no session, and that is no mistake on `api`
+if self.group == RouteGroup::Api && request.session().is_err() {
+    return Ok(next.run(request).await);
+}
+```
+- On `web` a missing session stays an error, or the check falls away unnoticed when the setup is wrong.
+- On `api` the refusal is always `403` as JSON, also without an `Accept` header, never a redirect to a page.
+
+**Test** on an `api` route with the session's cookie: too old, locked, second factor missing; next to them a good
+session that passes, and a request with a token that passes and costs no query more than before (count them).
+Counter-proof: the `api` line taken out (laravel-rust 0.7.0, laravel-rust-authentication 0.22).
 
 ## 4. Request data you can't trust
 
@@ -428,6 +518,26 @@ the parser normalises, a request never does, and the spellings grow with every l
   case with one trailing dot; mutation-test the equality.
 
 (laravel-rust-multi-tenant 0.3.0 on laravel-rust 0.4.0.)
+
+### 4.1f One function normalizes a host, and nobody normalizes twice
+
+**Symptom:** two packages that must agree on a host don't: a token issued for `https://shop.example` is refused at an
+endpoint that calls itself `https://shop.example:443`. Or `Host: shop.example..` counts as the trusted `shop.example`.
+**Cause:** each had its own copy of the rule. And a caller that already used the bare name asked a function that takes
+one trailing dot off again: one dot each, so two dots passed.
+**Rule:** one shared rule (laravel-rust-support 0.3: `bare_host`, `TrustedHosts::trusts`, `TrustedHosts::issuer`). Give
+`trusts` the host **as the request named it**, never one you cut before:
+
+```rust
+let host = bare_host(named.host()); // to compare with the application's own host
+let is_admitted = own.as_ref() == Some(&host) || trusted.trusts(named.host()); // not `trusts(&host)`
+```
+**Test** with a table of spellings, each run through every package that reads hosts, comparing the answers: upper case,
+one trailing dot, two trailing dots, the scheme's own port and another, port 80 behind TLS, a leading dot, an empty
+host, a subdomain, a look-alike suffix (`eviltenants.example`), user info, a path, a space, Punycode, IPv6 with and
+without brackets, short and long. 26 such spellings gave one issuer in both packages. When you replace old copies, run
+old and new on the same generated inputs and explain every difference. Counter-proof: hand the bare host to `trusts`;
+the case with two dots must go red.
 
 ### 4.2 `request.uri()`/`path()` return the *original* URI
 
@@ -1205,6 +1315,11 @@ async fn reported(step: impl Future<Output = laravel::Result<()>>) {
 }
 ```
 
+A panic in a listener does the same damage as its error: catch it in `reported` as well (`catch_unwind` around each
+poll), or a `500` only for existing accounts gives them away. The steps after a detected attack (a stolen remember
+cookie, a cloned passkey) follow the same rule: log entry, mail and event each on their own, or a broken listener takes
+the owner's warning (laravel-rust-authentication 0.22).
+
 Not through `db::after_commit`: when one callback fails, the framework skips the ones after it (0.5) and the transaction
 returns an error, so a failing listener takes the owner's mail about the lock with it. The same goes for signing out:
 end the session first, then write the entry and dispatch the event.
@@ -1398,6 +1513,12 @@ img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; ba
 frame-ancestors 'none'`, plus `upgrade-insecure-requests` on HTTPS. Roll out as `Content-Security-Policy-Report-Only`
 first.
 
+**With `ASSET_URL` (laravel-rust 0.7) the built files come from another origin**, such as a CDN. Set it for the
+frontend's build **and** at runtime. Allow that origin in `img-src` and `font-src` (laravel-rust-security-headers 0.6
+does it by itself; take out a source you added by hand). The CDN itself must send `Access-Control-Allow-Origin`, which
+module scripts and fonts need, and `Cross-Origin-Resource-Policy: cross-origin` instead of the app's `same-origin`.
+Without the variable nothing changes.
+
 **Rule:** before writing `'unsafe-inline'`, grep `node_modules/<lib>/dist` for `createElement('style')`, `nonce` and
 `textContent`/`innerHTML` after `appendChild`: most libraries take a nonce or ship their CSS as a file; one that
 fills an element after inserting it needs the empty-string hash too.
@@ -1425,8 +1546,11 @@ fills an element after inserting it needs the empty-string hash too.
 - **Playwright's headless shell never sends Reporting API reports** (not even over HTTPS after 70 s); the full
   Chromium (`executablePath: '/usr/bin/chromium'`) delivers within seconds. Don't call `report-to` broken from a
   headless-shell test.
-- A route in the `api` group gets its prefix: `/csp-reports` is `/api/csp-reports` unless the app sets
-  `api_prefix("")`.
+- **An address browsers call without a CSRF token (reports, beacons) belongs outside the middleware groups**
+  (`routing.routes(..)`), not in `api`. With `stateful_api()` the `api` group checks CSRF as soon as a session cookie
+  comes along, and `without_middleware::<PreventRequestForgery>()` doesn't reach that check (laravel-rust 0.7). Give the
+  route its own body limit and throttle. laravel-rust-security-headers 0.6 moved its address from `/api/csp-reports` to
+  `/csp-reports`.
 - Paths hold secrets (`/reset-password/{token}`): log only the first path segment of the page and only the origin of
   a blocked URL; cap body size and rate.
 - Cap a public endpoint that writes to the log twice: per client **and** overall. A limit per client alone lets many
@@ -1607,6 +1731,12 @@ the member the session names.
 - [ ] Access that should end on a new password, admin 2FA reset or ended sessions is refused at read time against a
       security stamp written in the core (no `cfg`); not only revoked by a listener a build can leave out; strict `<`
       and the build sequence tested.
+- [ ] Every guard of your own sets the framework's `Scopes`, from what the holder may still give, only on success;
+      `token_can` isn't relied on behind no guard (§3.9).
+- [ ] A second factor of the framework beside your own sign-in: refused at boot and again at every sign-in; the message
+      and the guide move the accounts first (§3.10).
+- [ ] Session checks run on `api` too, do nothing without a session, answer `403` as JSON (§3.11).
+- [ ] One shared function reads a host; it gets the host as the request named it; a table of spellings tests it (§4.1f).
 - [ ] No access decision on `host()`/`ip()` fallbacks; an anti-rebinding host check runs in every environment; trusted proxies per installation from the environment, no
       private /12 or /8; no `Redirect::back()` outside CSRF-protected writes.
 - [ ] Connections derived from the app's database URL drop or refuse `user`/`password`/`dbname`/`options` in its

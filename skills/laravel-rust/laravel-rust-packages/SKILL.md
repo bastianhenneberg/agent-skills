@@ -173,6 +173,7 @@ A package takes these from the crate instead of keeping its own copy (checked wi
 | Making a random secret | `random_token(len)`, which returns `NoRandomness` | `laravel::str::random`, which panics when the system has no randomness |
 | Handing a secret to its client once | `PlainSecret` (only `expose` shows it; `Debug` prints `[removed]`) | an own plain-text type per package |
 | A page for the app's menu | `MenuItem::new(label, href, flag)` (§4) | an own `MenuItem` struct |
+| Hosts besides the app's; `Retry-After` | `TrustedHosts`, `bare_host`; `seconds_to_wait` (0.3) | own rules: two packages disagree on one host |
 
 A name newly counted as a secret can change what a package records; say so in the changelog under Upgrading, with
 the names and the way out (`SecretNames::except`, renaming the field).

@@ -639,22 +639,33 @@ covers links in a dropdown rendered outside the sidebar.
 ```tsx
 const { setOpenMobile } = useSidebar();
 
-useEffect(
-    () =>
-        router.on('before', ({ detail: { visit } }) => {
-            if (visit.method === 'get' && !visit.async) {
-                setOpenMobile(false);
-            }
-        }),
-    [setOpenMobile],
-);
+useEffect(() => {
+    const stopWatchingVisits = router.on('before', ({ detail: { visit } }) => {
+        if (visit.method === 'get' && !visit.async) {
+            setOpenMobile(false);
+        }
+    });
+    // Back and forward show a page Inertia kept, without a visit.
+    const stopWatchingHistory = router.on('navigate', ({ detail: { type } }) => {
+        if (type === 'history') {
+            setOpenMobile(false);
+        }
+    });
+
+    return () => {
+        stopWatchingVisits();
+        stopWatchingHistory();
+    };
+}, [setOpenMobile]);
 ```
 
 `before` also fires for prefetches, `router.reload()` and polls; all of them are `async`, so without `!visit.async` a
 `<Link prefetch>` closes the menu before it is tapped. Signing out is a `POST` and leaves it alone. A search that
-visits by `GET` closes a menu opened while it was still waiting to send. The back button changes the page behind an
-open menu and leaves it open (popstate isn't a visit); close it there too if that matters. Test with the real router
-(`laravel-rust-testing` §8) and in a browser at 1170×2532 (Inertia 3.12).
+visits by `GET` closes a menu opened while it was still waiting to send. **Back and forward fire no `before`**, only
+`navigate` with `type: 'history'`. Close on that type alone: a background visit fires `navigate` too and would shut the
+menu under the finger. The same holds for a dialog in a persistent layout. Test with the real router
+(`laravel-rust-testing` §8) and in a browser at 1170×2532, with the browser's back **and** forward; counter-proofs:
+without the second listener, and closing on every `navigate` (Inertia 3.12).
 
 ## 7. Page-prop types generated from Rust (ts-rs)
 
@@ -768,6 +779,7 @@ before and after with `jq -S 'del(.version)'`.
 - [ ] Secrets not in `useForm` defaults, not in props that stay in history.
 - [ ] Forms send every shown box and checkbox list explicitly (`false`, `[]`); hidden boxes not at all.
 - [ ] No box is `disabled` to show an inherited value; what comes from elsewhere is a note beside it (§3.6).
+- [ ] A phone's menu closes on a link and on back and forward, not on background visits (§6.8).
 - [ ] Badges in tables break (`h-auto whitespace-normal`); measured at phone width.
 - [ ] No native date inputs; calendar months, weekdays and labels in the app's language; calendar lazily loaded.
 - [ ] Hand-built panels give focus back on Escape.

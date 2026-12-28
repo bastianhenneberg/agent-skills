@@ -219,6 +219,49 @@ on the row read under the lock: permissions are memoized per request, so an earl
 the later one; before the lock only `view`. A package path that cannot take the holder first (a revocation that runs
 token → grant, issuing by `client_credentials`) must not take it afterwards either, or it builds the cycle.
 
+**What the request remembers has to be forgotten after the lock, or the second check repeats the first** (laravel-rust
+0.7, laravel-rust-permissions 0.14). A rule decided before the transaction and again on the held row is worth nothing
+the second time when permissions are memoized: it gets the old answer. Hold, forget, decide, in one function that every
+changing path calls:
+
+```rust
+/// Holds `user` and decides on the account as it stands whether `me` may change them.
+async fn hold_to_change(me: &impl HasPermissions, user: &User) -> laravel::Result<User> {
+    let held = hold(user).await?; // `lock_for_update`, read anew, 404 when gone
+    forget_permissions_of(&held).await;
+    UserPolicy::changing(me, &held).await?.authorize()?;
+
+    Ok(held)
+}
+```
+It forgets the holder's permissions, not whether they are a super admin: that comes from the row just read. Cost in one
+application: two queries more per save, one per deletion. Test: take the right away while the request waits for the
+lock; counter-proof without `forget_permissions_of`.
+
+**Switches in `laravel::feature` have no row to lock before the first one is stored, and are memoized too.** Two changes
+at once then both log the same "before". Write a flag that means nothing first: its row is the lock everybody waits for,
+and only then read the switches, for the first time in this request:
+
+```rust
+feature::activate(changing).await?;    // the row lock: every change writes this flag first
+let before = Self::current().await?;   // not read earlier in the request, or the memo answers
+```
+Measured with two changes at once, 60 rounds: logs with a wrong "before" 59 → 0 on Postgres and MySQL, 10 → 0 on MariaDB
+(laravel-rust-mcp-access 0.16). While an old and a new release run side by side they don't share this lock.
+
+**A clean-up wrapped in a transaction takes part in the lock order.** Symptom: `prune` ends a grant and its tokens in
+one transaction, so that a crash leaves no half; afterwards deleting people whose expired grants are being pruned fails
+more often on MariaDB (`1020`): with three attempts 25 of 432 deletions instead of 2, without a retry 212 of 288 instead
+of 107. MySQL and Postgres stayed at 0 with the retries. Cause: what used to be several short statements now holds its
+locks until the commit, against a deletion that reaches the same rows another way. Rule:
+- Take the locks in the order of the other writers, with the same hold function, or clean up in smaller chunks. Wrapping
+  `delete` and then `revoke` as they stand turns the order round. (Neither was measured yet for the case above.)
+- Compare old and new on the **same** database, on all four drivers, with the rows really contested (delete exactly the
+  owners being pruned), with and without the retry, and give the numbers. "No deadlock on Postgres" says nothing about
+  MariaDB.
+- A clean-up that got safer may still be the right trade: there the old one failed itself on Postgres. Say what got
+  worse, and by how much.
+
 **Get-or-create inside a transaction you don't own: lock one row that is always there** (checked on 0.3.0, Postgres
 17, MySQL 8.4, MariaDB 11.8, SQLite). Symptom: opening "the" conversation of a pair or "the" channel of a project
 fails as a `500` when two do it at once, but only on MySQL/MariaDB, and only when called from an outer transaction such
@@ -1222,6 +1265,9 @@ and the loser's "remove my file, someone else was first" removes the winner's.
       condition; a `FOR SHARE` check reads a column outside every index.
 - [ ] MySQL/MariaDB: every path locks a table's rows by primary key, never one over an index and one by key; what is
       left is run again, and the function's docs say that `at_dispatch` listeners run per attempt.
+- [ ] After the lock, memoized permissions are forgotten before the second decision; switches are read only after a
+      write that locks (§3.3).
+- [ ] A clean-up in a transaction follows the lock order of the other writers, measured old against new on every driver.
 - [ ] Counters, log entries and writes whose row count decides something stand in a transaction (0.5 repeats a single
       statement after a lost connection).
 - [ ] A package translates field names by `label`, never by a bare name; work in a fresh context gets the language.

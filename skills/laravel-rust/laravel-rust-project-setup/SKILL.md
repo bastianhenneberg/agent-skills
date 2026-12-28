@@ -153,7 +153,8 @@ and origin kept, unused parts left out) than waited for.
   it must be copied in for the run.
 - **One full run, on the final commit.** While building, run the tests of what you change; the full run of **every**
   job, with the tests per feature, is mandatory on the final commit before every release, tag and merge to main. A
-  commit after it needs a new run. Between releases a job that builds each feature alone may only lint. Reason: full
+  commit after it needs a new run; the one exception is a package's lock commit (`laravel-rust-package-releasing` §3).
+  Between releases a job that builds each feature alone may only lint. Reason: full
   runs on intermediate states queue up on a shared machine, and they prove nothing about the commit that ships.
 - **Watch the disk of the build cache.** A job that builds every feature on its own fills its target directory with
   hundreds of gigabytes, and a full disk breaks every other build on it. `df -h` before a long run; empty that job's
@@ -325,6 +326,25 @@ and origin kept, unused parts left out) than waited for.
     `mode=` from the URL and append `mode=ro`. The framework sees it, begins with a plain `BEGIN` and sets no WAL
     pragma, so the file stays byte for byte as it was. Its URL parser takes the last `mode`, so the appended one wins.
     `query_only` also blocks TEMP tables and `ATTACH`, which `mode=ro` doesn't; where arbitrary SQL can run, set both.
+- **0.5 → 0.7, what to look at beside `docs/upgrade.md`** (checked with thirteen packages and an application):
+  - *Names from the new plural rules* (0.6: `Feedback` reads `feedback` instead of `feedbacks`, `{cach}` is `{cache}`).
+    The code still compiles, and a query then hits a table that isn't there. Work out both names for every `#[model]`
+    without `table`, every `.constrained()` and every `resource!`; say in a package's Upgrading notes that none changed,
+    or which.
+  - *Checks that mean "allowed" when a value is missing.* Your own guards set `Scopes`, session checks go on `api` too,
+    and the framework's second factor doesn't mix with another sign-in (`laravel-rust-security` §3.9 to §3.11). None of
+    the three fails to compile or turns an old test red.
+  - *Its messages.* 0.6 and 0.7 say four things more; a test that compares the set of translated messages with the
+    framework's finds them.
+  - *Workarounds.* The SQLite ones can go (`laravel-rust-testing` §5). Go through every other one with the issue it
+    names.
+  - *`ASSET_URL`* works at runtime from 0.7 on (`laravel-rust-security` §9.3). Remove it if it was only left over.
+- **At every framework minor ask what it does natively now, package by package and one level deeper.** Not only "is
+  there an API token package in it now?", but token abilities, second factor, password confirmation, host rules,
+  throttles on signing in, fonts and assets. Give each a verdict with its reason: *stays*, *rebuild on the framework*,
+  or *align with it*. Example: the framework's personal access tokens can't be extended (a closed store, fixed fields,
+  no required expiry, no binding to a resource), and moving to them would end every token already given out: stays, but
+  the guard now tells the framework what a token may do.
 - **Schema the framework builds itself differs by age.** When a new version's `queue::tables!` (or similar) creates
   the improved schema on a fresh database, a migration that alters the old schema fails there. Check first:
   `if !tx.schema().has_index("jobs", ["queue"]).await? { return Ok(()); }`. Test databases are fresh — the suite
@@ -363,6 +383,7 @@ and origin kept, unused parts left out) than waited for.
 - **Throwaway builds without debug info and incremental files:** `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=0`,
   `CARGO_PROFILE_TEST_DEBUG=0`. Without them the build directory for four packages took 46 GB. Old test programs stay
   behind after every change of the app's crate (18 of 36 GB), so look at the size between runs, not only at the end.
+  Many feature sets in one directory took it to 255 GB.
 - **Gates count only from a fresh clone** too (`git clone`, `--locked`): ignored `.env`, `public/build`, `node_modules`
   make local gates green that fail in CI. `cargo package` refuses a dirty tree: run it (and a remote CI run of a
   worktree) on the committed state, not with uncommitted files around.
@@ -395,5 +416,8 @@ and origin kept, unused parts left out) than waited for.
 1. `docs/upgrade.md` of the new version read; `upgrading-laravel-rust` from a fresh scaffold copied in.
 2. Every crate depending on `laravel-rust` allows the new version; `Cargo.lock` holds exactly one `laravel-rust`.
 3. Our packages bumped first (semver-major when framework types are public), app via `[patch]` until published.
-4. Optional changes adopted with a measurement (e.g. new indexes), migrations safe on fresh and old databases.
-5. Full gates incl. `rust-like-ci` and the tests per feature, on the final commit (§4); learnings re-checked and their version stamps raised.
+4. What the framework now does natively compared with what you built, one level deeper than whole packages (§6).
+5. New checks that fall back to "allowed" listed against your guards and entrances (`laravel-rust-security` §3.9).
+6. Optional changes adopted with a measurement (e.g. new indexes), migrations safe on fresh and old databases.
+7. Full gates incl. `rust-like-ci` and the tests per feature, on the final commit (§4); learnings re-checked and their
+   version stamps raised.

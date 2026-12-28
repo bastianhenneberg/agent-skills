@@ -189,7 +189,7 @@ must not miss:
 | Local clippy clean, CI red | `laravel-rust-project-setup` (CI) |
 | Starter example routes still live in production | `laravel-rust-backend` (starter examples) |
 | New translation keys not shown in E2E | `laravel-rust-testing` (E2E): keys load at app start |
-| Parallel SQLite tests fail at boot now and then | run SQLite test jobs with `--test-threads=1` (framework issue) |
+| Parallel SQLite tests fail at boot now and then | up to laravel-rust 0.5 only: `laravel-rust-testing` §5 |
 
 ## 12. End of session
 

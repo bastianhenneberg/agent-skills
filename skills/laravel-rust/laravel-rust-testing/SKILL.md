@@ -196,8 +196,15 @@ The most common failure in our reviews was not a bug in code but a test that sta
   atomic counter), or run the probes with `--test-threads=1`. Also: `eprintln!` of a passing test is captured; read
   probe output with `-- --nocapture`.
 - **The sum of all `test result` lines counts child processes too.** A test that starts its own binary again prints a
-  second result, and one that is meant to fail there prints `FAILED` in a green run. Count with `-- --list`, or only the
-  lines with `0 filtered out` (966 in the sum, 619 tests); the exit code decides.
+  second result, and one that is meant to fail there prints `FAILED` in a green run. Count with
+  `cargo test <the run's features> -- --list | grep -c ': test$'`, or only the lines with `0 filtered out` (966 in the
+  sum, 619 tests; elsewhere 654 to 660 for 636, another sum in each run); the exit code decides. With a target directory
+  shared by two clones `--list` also counted a test that exists only in the other one.
+- **"All passing in a run of every CI job on <date>" is true only of the commit that run was on.** Counts and date in a
+  README change with the tests: write the numbers from `--list`, then let the full run on that commit confirm them. A
+  run on the commit before doesn't count. Without the run, take the sentence out.
+- **What a guide says about the framework gets a test too.** A draft said `logout_other_devices` signs out the current
+  browser; the test showed that its session stays while every remembered browser ends, the current one's included.
 - **Doctests need a build directory of their own when another build runs beside them** (`CARGO_BUILD_BUILD_DIR`). Else
   all of them go red with "extern location … does not exist".
 - `cargo test` without `--no-fail-fast` stops after the first red test binary — counts look too small, and a
@@ -246,6 +253,11 @@ to change. To test what happens to a stored value a hand or another version chan
 `laravel-rust-packages` §3), give that test an app with `.with_envs([("FEATURE_STORE", "database")])` (the `features`
 table migrated), let a first request store the default, change the row with `db::table("features")`, and read the
 effect over HTTP.
+
+**A fake belongs to the application in whose scope it is called.** A test with a second application on a database of its
+own calls `mail::fake()` inside `second.scope(..)`, or the first one records nothing. A user type implemented by hand
+has to be in that application's container before `auth.session::<P>()` finds its provider:
+`with_services(|app| { app.instance(P); })`.
 
 **An event fake turns the listeners off.** `laravel::event::fake().only::<E>()` holds `E` back, so the
 `#[listener]`s on it don't run, and a test that a listener writes (an audit entry) sees nothing. Assert the listener's
@@ -309,6 +321,10 @@ with `X-CSRF-Error: token-mismatch` since 0.3.0, `419` before) with
 `.header("sec-fetch-site", "cross-site")` (plus `x-inertia` for the Inertia branch); test the token path with
 `same-site`.
 
+**"This route needs no CSRF token" is green without proving anything** for the same reason: every route passes with the
+client's own header. Send `.header("sec-fetch-site", "none")` and a session cookie, and post the same way to an ordinary
+route, which must answer `403` (laravel-rust 0.7).
+
 **CSRF probes against the running app (E2E, pentest) are measured on the state, never on the status code.** An app
 that turns an Inertia CSRF refusal into a toast plus `Redirect::back()` answers a refused forgery with the same 303 as a
 successful save. Pick a target without side conditions (an appearance or locale switch, not a profile form that wants
@@ -363,6 +379,13 @@ every disk were full; the feature test stays green and the old one goes red at i
   its helper; `travel` then moves a stopped clock.
 - *Query counts.* Freeze the clock around the measurement: a token notes its last use again after a minute, so a slow
   run costs one query more.
+
+- *Crowds.* A test database has one connection, and every query wakes all who wait for it, so the cost grows with the
+  square of the crowd: 100 requests at once took about 9 s of computing. Test the limit with the smallest crowd that
+  shows it (§6).
+
+To reproduce such a failure run the same test binary twelve times at once on two cores
+(`taskset -c 0,1 nice -n 19 <binary> <test>`), before and after the fix: 10 of 12 red, then 0 of 12.
 
 **"It was the load" is an explanation only once it is measured.** Keep the error text of every red run, in a log of its
 own per run; two red tests stayed unexplained because only their names were left. Then run the test alone against a
@@ -588,25 +611,18 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   disk, 1409 s on disk for the version before).
 - A package's tests bring their own driver under `[dev-dependencies]`; check which database they really use before
   writing "packages test on SQLite".
-- **SQLite slots and "database is locked" without waiting.** On SQLite, `refresh_database()` hands a test's slot to
-  the next test before the last test's connections have closed (the close is spawned, not awaited), and the new
-  test's claim fails at once with `SQLITE_BUSY`: a SHARED→RESERVED upgrade against another RESERVED holder would
-  deadlock, so the busy timeout never applies, and WAL only changes the message. Run a package's SQLite job with
-  `-- --test-threads=1` and say why next to it (a framework issue, test mode only). Checked against laravel-rust
-  0.3.0. One thread makes it rare, not impossible: the close is still not awaited, and on 0.4.0 a package's SQLite job
-  failed once under load while booting a test (`DELETE FROM refreshed_database` in `refresh_database`, database
-  locked), green on the rerun. Read such a single red at boot as this, rerun once, and count it; don't take it for a
-  failure of the test. Under load it is not rare: at a load of 9-13, 4 of 7 runs of the same code went red, each with
-  one to four tests in a row that the change didn't touch. Compare with the last release under the same load before
-  blaming the change. Still so in laravel-rust 0.5.0, with one thread too. Only tests that fail while booting, with this
-  statement, count as this; run the same commit again and report the red run as well.
-  It is the framework's rust-framework#1223, fixed by #1456 after 0.5.0: the slot's file lock goes before the
-  `laravel-sqlite` worker of the previous test has rolled back and closed. Until a release has it, a test helper may
-  wait, bounded (10 s), until no thread named `laravel-sqlite` is left (`/proc/self/task/*/comm`), on SQLite only,
-  with "remove once laravel-rust ships rust-framework#1456" beside it; a test that builds several apps drops each and
-  waits asynchronously before the next. `busy_timeout` and another journal don't help. Measured in laravel-rust-audit:
-  4 of 20 runs red without, 0 of 90 with. Before writing a framework issue, search `laravel/rust-framework` (not
-  `laravel/rust`) for one that exists.
+- **SQLite tests run in parallel again since laravel-rust 0.6.** Up to 0.5 `refresh_database()` handed a test's slot to
+  the next one before the last connections had closed, and the new test failed while booting with `database is locked`
+  (rust-framework#1223, fixed by #1456). Raise the framework, then take out what was built against it:
+  `--test-threads=1` in CI and scripts, and a helper that waits for `laravel-sqlite` threads. Before you do, run the
+  suite under load, with more threads than cores: 15 of 15 and 12 of 12 runs with 16 threads green in three packages. On
+  0.5 and older keep `--test-threads=1` with its reason beside it; one thread makes the failure rare, not impossible. A
+  `database is locked` on 0.6 or newer is no longer this: look for its cause. Before writing a framework issue, search
+  `laravel/rust-framework` (not `laravel/rust`) for one that exists.
+- **A read replica without a second server:** two SQLite files. Migrate and fill the first, copy it with
+  `VACUUM INTO '<second>'`, change the first (revoke the token), and start the application with `DATABASE_URL` on the
+  first and `DB_READ_HOSTS` on the second. What must hold at once (a revocation) is refused; counter-proof without
+  `use_write_connection()` (laravel-rust 0.7).
 - **A throwaway Postgres takes 100 connections**, and a large test file uses them up: tests then panic while booting.
   Run it with `-- --test-threads=4`, or start the server with `-c max_connections=300`.
 - **The first database test binary after a rebuild is the one that times out under load.** Every change to the
@@ -1038,6 +1054,9 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   END
   ```
 
+  A trigger that also runs on `DELETE` ends with `RETURN COALESCE(NEW, OLD)`: `NEW` is null there, and `RETURN NEW`
+  silently drops the deletion.
+
   Assert all or nothing (the change with its log entry, or neither) and that the abort really came (the counter is
   2). On MySQL/MariaDB `CREATE TRIGGER` is DDL: run it on a database of its own ("A real deadlock needs an app
   without `refresh_database()`"). SQLite has no such abort; skip it there with a word. Counter-proof: with the old
@@ -1058,6 +1077,24 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
 - **A test proves an order only on the databases where it goes red.** MySQL and MariaDB check a foreign key before they
   take the row of an upsert, but not before that of a plain update, so a test of "log entry before count" with an upsert
   is green there in both orders. Swap the order on every database the test names.
+- **A rule checked before the transaction and again under the lock needs a test for the second check.** Ordinary tests
+  reach only the first: with the check under the lock taken out, four suites stayed green. For each rule let the other
+  side hold the row, change what the rule is about, and commit once the request waits; the request must then be refused,
+  and the row be as before:
+
+  ```rust
+  let race = Race::with_second_side(0);
+  let promotion = format!("SELECT id FROM users WHERE id = {id} FOR UPDATE; \
+                           UPDATE users SET is_super_admin = true WHERE id = {id}", id = ada.id);
+  let held = hold_until(&promotion, &race); // commits once the other side waits
+  let calling = async {
+      race.holding.wait().await?;
+      let change = json!({ "user": ada.id, "is_active": false });
+      Ok::<_, laravel::Error>(mcp_call(own, &token, "users_update", change).await)
+  };
+  let (held, answer) = laravel::task::join!(held, calling);
+  ```
+  Counter-proof: take out **only** the second check, one rule at a time.
 - **One connection makes two requests take turns** (`DB_MAX_CONNECTIONS=1`, a database of its own). That hits a window
   between a commit and the next query every time, on every database.
 - **Stage a race between a list and a lock without sleeping.** A job reads a list, then locks each row. Register a
@@ -1189,6 +1226,8 @@ Setup that works with the starter's Vite Plus:
 - **Compare a list of exceptions by occurrence, not by name.** A test that scans source for calls with a non-literal
   argument and compares `new Set(found)` with an allow list lets every later call through whose variable is named like
   an exception (`text`, `key`). Compare the sorted list itself.
+- **Generate a package's page types from an application without the test routes.** Otherwise `wayfinder:generate` also
+  writes an `actions` folder for the test's own handlers.
 - Prove "test code is not in the bundle" with byte-identical builds of the commit and its parent
   (`sha256sum` over `public/build`), not similar sizes.
 
@@ -1232,6 +1271,10 @@ Tests are not enough; look at the running app. What makes an E2E check count:
   (a button named otherwise, a toast over "Save"): look at the picture before reporting a bug.
 - **A check that finds nothing must fail.** "No recording failed" passed though one had: the script read the rows after
   a later step had deleted them. Assert first that the rows are there, and read them before the step that removes them.
+- **A script that reads a log line waits for it.** Under `set -e -o pipefail`, `link=$(journalctl … | grep -o 'http.*')`
+  ends the script without a word when the line isn't there yet. Poll with a limit, and say what is missing when it
+  runs out. The same after a reload of Caddy: wait for `load complete` in its journal, or the counter-proof measures the
+  old configuration.
 - **A window in time is hit by a state, not by a wait.** Run the worker with `queue:work --sleep 0` and trigger the next
   step when the database shows the state you need. A fixed wait hits it now and then.
 - **To test what a page misses before it listens, hold every request to `/broadcasting/auth`**, not only the first: a
@@ -1356,6 +1399,9 @@ No real devices or accounts: Playwright (`playwright-core` with `/usr/bin/chromi
 - [ ] Throwaway databases run with their data directory on `--tmpfs`; `docker inspect` lists no volume (§5).
 - [ ] A test that forces an error through a schema change skips MySQL (implicit commit on DDL) or shadows the table
       with a temporary one there, and ran on all three drivers; a test for one driver says why it is skipped elsewhere.
+- [ ] A rule checked again under the lock has a race test of its own; counter-proof without only that check (§6).
+- [ ] Test counts come from `--list`; a README's "all passing on <date>" from the run on exactly that commit (§1).
+- [ ] "Needs no CSRF token" tested with `sec-fetch-site: none` and an ordinary route that answers 403 (§2.5).
 - [ ] Every retried transaction has a test that aborts it once with 40001/1213 and finds all or nothing.
 - [ ] Concurrency probes: the old code red on the same database first; every failure counted; different holders;
       session load with `SESSION_DRIVER=database`.
