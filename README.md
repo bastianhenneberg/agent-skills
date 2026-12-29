@@ -6,6 +6,7 @@ Agent skills collected from real projects, one folder per family:
 |---|---|
 | [`skills/laravel-rust/`](skills/laravel-rust/) | Building with [Laravel for Rust](https://crates.io/crates/laravel-rust) the way our apps and packages are built |
 | [`skills/mobile/`](skills/mobile/) | Native apps on a shared Rust core: Kotlin/Compose on Android, SwiftUI on Apple (planned) |
+| [`skills/blood/`](skills/blood/) | Writing and testing programs in [Blood](https://blood-lang.org), including native windows with `pkg/ui` |
 
 ## Laravel for Rust
 
@@ -89,3 +90,22 @@ npx -y skills add bastianhenneberg/agent-skills --skill 'rust-mobile-core' --ski
 | [`android-app-setup`](skills/mobile/android-app-setup/SKILL.md) | Setting up or upgrading the Android project, wiring screens to the core, the quality gates (warnings as errors, ktlint, detekt, Lint, R8), release-only crashes, the emulator without KVM. |
 | [`android-security`](skills/mobile/android-security/SKILL.md) | Storing tokens (Keystore), backups, pairing and TLS pinning in the core, exported components, permissions, native code. |
 
+## Blood
+
+[Blood](https://blood-lang.org) ships its own agent skill (`blood guide`, installed with the toolchain). These skills
+complement it with what we measured porting a desktop application to Blood: the toolchain, traps the official list
+doesn't have, porting against the original's outputs, and `pkg/ui` windows tested end to end. Each names the Blood
+version it was checked against.
+
+### Install
+
+```bash
+npx -y skills add bastianhenneberg/agent-skills --skill 'blood-*' -y
+```
+
+### Skills
+
+| Skill | Use when |
+|---|---|
+| [`blood-language`](skills/blood/blood-language/SKILL.md) | Setting up the toolchain (a miscompiling system Clang, a `BLOOD_CC` wrapper), diagnostics the official skill doesn't explain, porting a program and checking it against the original. |
+| [`blood-ui`](skills/blood/blood-ui/SKILL.md) | Building or testing a `pkg/ui` window: pointer coordinates, drawing many pixels, a first tick and timers with file access, windowless input tests, a real window in a headless compositor. |
