@@ -22,7 +22,9 @@ The most common failure in our reviews was not a bug in code but a test that sta
 - **Every negative check gets a positive control with the same tool.** "The secret is not in the log" needs a line
   that *is* in the same capture; "refused" needs the same request with a valid credential that passes. For an error,
   assert the particular reason (the message, the field, the status), not only "failed": a test that refuses for some
-  other reason (a missing CSRF token, a typo in the route) stays green on code without the guard.
+  other reason (a missing CSRF token, a typo in the route) stays green on code without the guard. "The old cookie stays
+  signed out" was green only because the browser had received a guest cookie in between: ask for the leak first, before
+  any other request, and run every new check on the version before, where it must fail.
 - **A test that something stays, or doesn't happen, must also prove that the action works.** Symptom: a test changes
   A and asserts B untouched, and stays green when A is never stored; "a refused call changed nothing" stays green on
   a fixture where the call can't work at all (a tenant row without its database: without the guard the call fails
@@ -50,44 +52,43 @@ The most common failure in our reviews was not a bug in code but a test that sta
   counter still at 0, the rows unchanged. Install `queue::fake()` only after the setup: sending the setup's message
   pushes jobs of its own. Counter-proof: drop the refusing listener; the test must go red (the event broadcast, the
   file gone, the counter at 1). Turning the counter into a second `listen_at_dispatch` proves nothing: the refusing
-  listener before it ends the dispatch, so it never runs (laravel-rust 0.3.0, mcp-access 0.10.0).
-- **Counter-proofs in a warm build cache need a fresh mtime.** Cargo rebuilds by modification time. A file restored
-  or copied in with an older mtime than the last build (a mutation run before, a cache kept per name) is taken as
-  unchanged, and the tests run the previous mutation's binary. Symptom: the *original* goes red with exactly the
-  failures of the last mutation. `touch` the mutated files before every `cargo test` of a series, and start each
-  series with an original run that must be green.
-- **A build cache copied from another folder doesn't rebuild your crate at all.** Mutants in copies (`gegen/m1`, …),
-  each with its own `CARGO_TARGET_DIR` warmed by `cp -a --reflink` from the original's target: the dep-info there
-  names the **original's** absolute source paths, cargo finds those unchanged and runs the original's tests. `touch`
-  on the mutant's files doesn't help, they aren't in the dep-info. Symptom: a mutant that should be caught stays
-  green, or only a flaky test goes red. Run `cargo clean -p <crate>` in every copied target before its first
-  `cargo test` (dependencies stay warm), and start the series with an unchanged copy that must be green. An
-  unexpectedly green mutant is first a suspect stale build.
-- **Two copies of one crate must not share a target or build dir either.** A worktree and its mutation copy with the
-  same `CARGO_TARGET_DIR`/`CARGO_BUILD_BUILD_DIR`: after a mutant ran in the copy, `cargo test` in the worktree ran
-  the mutant's build — a correct tree went red with the mutant's failures (and a just-written test failed for no
-  reason). Give every copy its own directories; when the real tree turns red right after a mutation series, `touch`
-  its sources and run again before reading anything into it.
-- **A remote CI cache kept per name can test the previous library too.** Twice a CI run on another machine went red
-  exactly like the counter-proof with the old code, while the same tree was green locally on every driver. After
-  cleaning that name's cache the run was green. A red CI run that looks like old code is first a suspect cache.
+  listener before it ends the dispatch, so it never runs (laravel-rust 0.3.0, mcp-access 0.10.0). Such a test proves
+  "in the same transaction" only when the step under test itself fails: when an earlier step fails, no row is there
+  even if the call comes after the commit.
+- **A counter-proof counts only if cargo built the mutant.** Cargo decides by modification time and by the source paths
+  in its dep-info, not by content, and runs a stale binary without a word:
+  - a file restored or copied in with an older mtime than the last build counts as unchanged: `touch` the mutated files
+    before every `cargo test` of a series (symptom: the *original* fails exactly like the last mutant);
+  - a target warmed by `cp -a --reflink` from another folder names that folder's sources: `cargo clean -p <crate>` in it
+    before the first run;
+  - two copies of one crate (a worktree and its probe, two clones) with one `CARGO_TARGET_DIR`/`CARGO_BUILD_BUILD_DIR`
+    run each other's binaries: three mutants stayed green until the sources were touched, then all three went red,
+    and a correct tree failed with a mutant's failures. Give every copy its own directories.
+
+  Start each series with an unchanged run that must be green, and look for `Compiling <crate>` in every mutant's log.
+  When all mutants stay green, suspect the build before the test. A CI cache kept per name on another machine can run
+  the previous library too: a red run that looks like the old code is first a suspect cache.
 - **A guard enforced twice survives removing one copy.** Single use of a link checked by the lookup (`find` skips
   spent rows), by the delete's row count, and by "the account no longer awaits it": removing any one leaves the test
   green. That is defence in depth, not a weak test — but only a mutant that removes **all** copies proves the test
   sees the property. Write down which single mutants stay green and why (one guard is the race guard between two
   requests, which a sequential test can't reach). A single mutant that stays green for no such reason is a gap: add
   the case (here: the account got its password some other way while the link was still open).
+- **When two steps end the same thing, assert after each.** Every test of "switching an account off ends its access"
+  switched it on again before checking, and switching on ends it too: with switching off revoking nothing, one test went
+  red in the browser and none over MCP. Assert the state between the steps (rows in `sessions`, `api_tokens`, OAuth
+  grants), and counter-prove each place with that effect on its own (off and on, browser and MCP, handler and console),
+  selected by `MUT` with one build. Likewise a test of the end state doesn't guard a lock when a second path (a webhook)
+  repairs the same case later.
 - **A time limit can hide the old behavior.** A test that proves "this no longer waits" must stay below every
   timeout of the old code. A store whose writer barrier waited at most 2 s: with a backlog of 4 MiB the old code hit
   the 2 s limit, returned with work still pending and passed the first case. With a backlog the writer clears in
   ~0.2 s, the old code fails every time. Run the counter-proof and check *which* case goes red.
 - **A back-off must be tested with the traffic that writes the same state.** A supervisor kept a failing child's
-  retry delay only in a shared column ("next try at now + wait"). Two other writers set that column too: queueing a
-  job marked it "due now", and a later step wrote `LEAST(column, now)`. The test with one job and nothing after it
-  was green (1 start); with a job queued every 0.5 s the broken child started every ~2 s, each start reported. Keep
-  the back-off where only its owner reads it (an in-memory "waiting until" checked before starting), and test it with
-  new work arriving while it waits. Counter-proof the reset too: removing the "clear after success" *call* (not the
-  helper) must turn a test red.
+  retry delay only in a shared column, which queueing a job and a later step set too. With one job the test was green;
+  with a job queued every 0.5 s the broken child started every ~2 s. Keep the back-off where only its owner reads it
+  (an in-memory "waiting until"), and test it with new work arriving while it waits. Counter-proof the reset too:
+  removing the "clear after success" *call* (not the helper) must turn a test red.
 - **Code that reads another program's language is tested against that program.** A function that masks the values in SQL
   passed its hand-written cases and left parts of literals standing (MySQL: double quotes and a backslash; Postgres:
   dollar quoting, and `\'` with `standard_conforming_strings = off`). Generate random literals from the awkward
@@ -123,26 +124,19 @@ The most common failure in our reviews was not a bug in code but a test that sta
   `lang-server/` leaves it English. A list that only keeps a text in use demands no translation. Counter-proofs:
   German missing, German only in `lang-server/`, a label behind a constant, a label from a package.
 - **A refusal that changes shape needs the new shape asserted on every path that produces it.** A limit with a minute
-  and an hour bucket started answering with a message (`422` + field error for forms, `429` + `Retry-After` + message
-  for JSON) instead of the framework's bare `429`. The tests checked the message after the minute was used up; the hour
-  was tested only as "JSON gets `429`". Reverting just the hour bucket to the old error left the whole suite green,
-  because the old error is a `429` too. When you replace an error, assert what is new (body, header, field), not the
-  status the old error had as well, once per branch that maps into it. (laravel-rust 0.3.0)
+  and an hour bucket started answering with a message instead of the bare `429`; the hour was tested only as "JSON gets
+  `429`", so reverting just it left the suite green. Assert what is new (body, header, field), once per branch that maps
+  into it (laravel-rust 0.3.0).
 - **Mutate a rate limit's key, not only its number:** "n allowed, n+1 refused" with one token stays green when the
   key becomes global (`"mcp"`) or per token (`mcp:{holder}:{token_id}`). Test the scope: two credentials of the same
   holder share one budget, and another holder keeps its own.
-- **Polymorphic owners (`holder_type` + `holder_id`) need a case with equal ids.** A per-holder limit or list tested
-  with two users stays green when the `holder_type` filter is dropped, because users and service accounts live in
-  different tables and rarely share an id by chance. Create one kind, then the other **with the same id set when
-  creating** (`create!(ServiceAccount::factory() { id: user.id })`, `create!(Robot { id: user.id, name: "Importer" })`),
-  give one kind the full quota, and assert the other is unaffected. Never rely on two tables' sequences handing out
-  the same id: rollbacks don't reset sequences, so whether they match depends on which tests ran before — green
-  locally, red in CI (`left: 1, right: 5`). Counter-proof such a test by creating a few rows before it. Creating in a
-  loop until the ids match is order-independent too, but costs as many inserts as the sequences are apart.
-  One such test covers one query: every query that filters by the kind needs its own. A test for who was in the room
-  (`read_by`) stayed red without its kind filter, while the access rule beside it (`member_kind` in the host check)
-  could be dropped with the whole suite green: an agent with a host's id would read what the host may. List the
-  filters (`rg '_kind").eq'`) and drop each one alone. (laravel-rust 0.4.0)
+- **Polymorphic owners (`holder_type` + `holder_id`) need a case with equal ids.** Tested with two users, a per-holder
+  limit or list stays green when the `holder_type` filter is dropped: users and service accounts live in different
+  tables and rarely share an id. Create the second kind **with the first one's id**
+  (`create!(ServiceAccount::factory() { id: user.id })`), give one the full quota and assert the other is unaffected.
+  Never rely on two sequences matching: rollbacks don't reset them, so it passes locally and fails in CI. One such test
+  covers one query: list the filters (`rg '_kind").eq'`) and drop each alone. An access rule (`member_kind` in the host
+  check) could go with the whole suite green while the list beside it had its test (laravel-rust 0.4.0).
 - **"Once for each X" needs at least two X in the test.** An event or log entry sent once per record a search
   returns, tested with one record and several lines of it, catches "once per line" but not "once for all": with one
   record both are one. Give the test two records and assert the count and each id; counter-prove with only the first
@@ -162,11 +156,9 @@ The most common failure in our reviews was not a bug in code but a test that sta
 - **Assert the message the user sees, whole:** a check for a word you expect in it ("Sekunde") breaks on the real
   text ("… in 12 s …") or, worse, passes on an unrelated message that happens to contain the word. Read the field
   error from `response.session("errors")` or `assert_invalid_messages` and compare the full sentence in each language.
-- **An error code shared by several causes proves nothing alone.** JSON-RPC `-32602` (invalid params) is what an MCP
-  server answers both for a tool it doesn't know or the token may not see ("Unknown tool: …") and for malformed
-  arguments (`"arguments": null` → "invalid type: null"). A probe "null arguments are refused before the tool lookup"
-  that only compared the code stayed green on the old versions, where the call reached the lookup. Assert the message
-  too, and pick a tool the token may call. Checked with laravel-rust-mcp-access 0.10.1 and rmcp 3.15.
+- **An error code shared by several causes proves nothing alone.** MCP's `-32602` means "unknown tool" as well as
+  malformed arguments; a probe that compared only the code stayed green on the old versions. Assert the message too,
+  with a tool the token may call (laravel-rust-mcp-access 0.10.1, rmcp 3.15).
 - **Two rules that both answer `403` hide each other.** "A member can't remove the only host" stayed green with the host
   check gone, because the rule about the last host refused it too. Assert the refusal's message, or choose data that
   only one rule refuses, and take out each rule on its own: each must turn a test of its own red.
@@ -195,16 +187,14 @@ The most common failure in our reviews was not a bug in code but a test that sta
   `Authorization` headers can't be sent through `app.post(..)`: the "refused" test then sends one and proves nothing.
   Build the request as `axum::http::Request` with two `.header(..)` calls, wrap it with `Request::from_http(..)`, and
   call the function that reads the header (a guard's `authenticate`, a small `sole_bearer_token`) directly.
-- **Files named after `std::process::id()` are shared by every test of the binary.** libtest runs the tests of one
-  binary as threads of one process. Two probes writing "starts" to `temp_dir()/…-{pid}-worker-starts` at the same
-  time added up their counts (5 instead of 1, a false finding). Name such files per test (the test's name or an
-  atomic counter), or run the probes with `--test-threads=1`. Also: `eprintln!` of a passing test is captured; read
-  probe output with `-- --nocapture`.
+- **Files named after `std::process::id()` are shared by every test of the binary** (its tests are threads of one
+  process, §6): two probes added up their counts. Name them per test, or run with `--test-threads=1`. A passing test's
+  `eprintln!` shows only with `-- --nocapture`.
 - **The sum of all `test result` lines counts child processes too.** A test that starts its own binary again prints a
   second result, and one that is meant to fail there prints `FAILED` in a green run. Count with
   `cargo test <the run's features> -- --list | grep -c ': test$'`, or only the lines with `0 filtered out` (966 in the
-  sum, 619 tests; elsewhere 654 to 660 for 636, another sum in each run); the exit code decides. With a target directory
-  shared by two clones `--list` also counted a test that exists only in the other one.
+  sum, 619 tests; elsewhere 654 to 660 for 636, another sum in each run); the exit code decides. "0 tests", or fewer
+  than expected, is not green.
 - **"All passing in a run of every CI job on <date>" is true only of the commit that run was on.** Counts and date in a
   README change with the tests: write the numbers from `--list`, then let the full run on that commit confirm them. A
   run on the commit before doesn't count. Without the run, take the sentence out.
@@ -519,6 +509,8 @@ pub fn count_queries() -> Arc<AtomicUsize> {
   `/login` and costs one query. Require the signal the app sends only on success (the success toast in the flash, a
   status the endpoint answers only then), so a guest, sudo or two-factor redirect fails the helper itself. Checked
   against laravel-rust 0.4.0.
+- **A budget's comment comes from the test that holds the budget.** Record the statements with `db::listen` there and
+  name each in the comment; a probe in another setup (file sessions) listed fewer.
 - Memory cache in tests hides the queries a database cache costs in production (rate limits: 1–2 per check). Say
   so in the evidence. See `laravel-rust-performance`.
 
@@ -534,6 +526,10 @@ The same holds for refusals: a check that the web handler and an MCP tool share 
 per entry point, or a later shortcut in one of them goes unnoticed. To find the gaps, remove the check in the action
 and run the test files of every entry point with `cargo test --no-fail-fast`; each entry point that stays green gets a
 test that expects the refusal. Checked against laravel-rust 0.4.0.
+
+When `db::transaction` moves from an action into its callers, search the tests for direct calls of the action: they now
+run without a transaction, and "a refused log entry undoes the change" fails though every handler is right. Call the
+action in a transaction there too.
 
 A refusal over MCP is visible text, so its test asserts the sentence in the holder's language, not only `isError`.
 Field errors (422) usually go through the application's translation of input errors; refusals (403, a package's
@@ -781,7 +777,9 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
 
   Test such cross-record pairs through the tool, not only through the route (merge a person while someone is placed at
   her organization: 40 of 80 calls failed on MariaDB through MCP, 0 through the route). Either lock those rows before
-  the first read, or have the outer transaction retry.
+  the first read, or have the outer transaction retry. Add attempts where the outermost transaction starts (a handler,
+  a console command). laravel-rust-mcp-access already runs each tool call in a transaction of its own and repeats the
+  whole call on a conflict, so attempts inside a tool change nothing.
 - **Rows found only after the first locks: take them with `.skip_locked()`, not by waiting.** A change that locks
   the records it names, then reads again which further rows it needs (the organizations a person's places moved to in
   between), closes a circle when it waits for them: the change holding such a row typically waits for a record the
@@ -968,14 +966,18 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   Run such a change in `transaction_with_attempts(3, …)` and counter-prove with one attempt: MySQL and MariaDB fail
   with `Deadlock found when trying to get lock`, Postgres stays green. Keep it as a probe against throwaway
   databases, not in the suite: it depends on timing and needs a database of its own. Checked against laravel-rust
-  0.3.0.
+  0.3.0. Without timing: let the opposing transaction write many rows first, so the database doesn't pick it as the
+  victim; it holds the secondary index with `shared_lock()`, polls `information_schema.innodb_trx` until the request
+  waits, then reaches for the request's row. Run it at least 40 times without the protection: gap locks turned it green
+  3 of 40 times, until another row in between separated the gaps (laravel-rust 0.7.0).
 - **The process id alone doesn't make a database name unique.** All tests of a file run as threads of one process. Two
   tests with the same prefix (`races_<pid>`) dropped each other's database: red only when both overlap, so the full run
   failed, 15 rounds afterwards were green, and it looked like load (`503` after 30 s). Started together, just those two,
   they failed 12 of 12 times. Build the name from the test's own name plus the process id, and a folder likewise per
   run. After each new test look for doubles:
   `grep -rhoE 'on_own_database\("[a-z_]+"' tests | sort | uniq -d` prints nothing. Counter-proof: give two tests one
-  name and start only them.
+  name and start only them. For the same reason no `static Notify` (or any static signal) in a test file: one test
+  wakes another. Give each app its own through `app.instance(..)`.
 - **An ignored test without `refresh_database()` empties the contributor's database.** Such a test runs on the
   database `DATABASE_URL` names itself, not on a copy, and typically starts with `migrate:fresh --force`. `#[ignore]`
   is no guard: `cargo test -- --include-ignored` is a common habit, and the README tells contributors to point
@@ -1074,10 +1076,11 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
   (laravel-rust 0.4.0, laravel-rust-authentication 0.17.2).
 - **A concurrency probe counts against the old code on the same database.** A green run of a new lock says nothing
   until the old code went red in the same setup: same server, same data directory, same load, same probe. Count every
-  answer that isn't a success, not only deadlocks (`1213`, `1205`, `1020`, duplicate key, `409`, `500`), and use
-  **different** holders as well as one: two first inserts for different keys meet in the index gap, one key doesn't.
-  Two copies of one crate with the same version need their own `CARGO_TARGET_DIR` (§1): with a shared one, cargo
-  mixed up the binaries, and the numbers of a whole series belonged to the other state.
+  answer that isn't a success, not only deadlocks (`1213`, `1205`, `1020`, duplicate key, `409`, `500`), by kind and
+  status and for every request, those the change doesn't touch too (one probe counted only the saves and missed the
+  `500`s of requests that changed nothing). Use **different** holders as well as one: two first inserts for different
+  keys meet in the index gap, one key doesn't. Give each run its own log file, so a later run can't overwrite the
+  evidence.
 - **A lock order is proven by what the waiter doesn't hold, not by waiting for a deadlock.** Which side loses is the
   database's choice, and a side that runs its transaction again stays green. Hold the rows in the test until the other
   side waits (processlist), then show with `SELECT … FOR UPDATE NOWAIT` that it holds nothing that is needed next. Count
@@ -1123,7 +1126,8 @@ Console commands specifically (see `laravel-rust-backend` §8.1):
 - **Load tests around sessions run with `SESSION_DRIVER=database`.** The test default `memory` leaves out exactly the
   writes that deadlock: ending other sessions, `destroy_others`, the session row of every request. A load test of
   "switch the second factor on" missed the deadlock in memory; with the database driver the old code failed 32 of
-  60 times on MySQL (laravel-rust 0.4.0, MySQL 8.4, MariaDB 11.8).
+  60 times on MySQL (laravel-rust 0.4.0, MySQL 8.4, MariaDB 11.8). Assert that statements on `sessions` ran at all:
+  with none, the test proves nothing about them.
 - A green Rust race test outside the database (memory cache, throttles) is weak evidence too: the test app may run the
   second request after the first finished. Measure with `Instant` that both really read first.
 - Unique index + parallel inserts: assert the loser gets a field error, not a 500.
@@ -1298,11 +1302,24 @@ Tests are not enough; look at the running app. What makes an E2E check count:
   nothing. Check both sides: the message is missing while the requests are held, and appears once, without a reload,
   after they go through. For a lost connection put Playwright's `routeWebSocket` between page and Reverb and close it
   there; the server stays up.
+- **To test a request that comes between a redirect and its page, put it there with a route.** A race such as "a
+  channel's authorization uses up the toast" lives in a gap of some 100 ms and is hit only now and then. In Playwright,
+  route the form's request, take its answer with `route.fetch({ maxRedirects: 0 })`, send the other request from the
+  page (`page.evaluate` with `fetch`), and only then `route.fulfill({ response })`: the browser follows the redirect
+  after it, every time. A request that must arrive late with the old session (after sign-in or password confirmation
+  replaced the ID): hold it in a route, replay it from Node with its old `Cookie` header, and fulfil the browser's
+  request with that answer. Tag the held request with a header and find it by the tag: the page sends requests of its
+  own to the same path. The replay needs `host` (Playwright's `allHeaders()` has none, and the trusted-hosts check
+  answers 400) and `content-length`; `route.fulfill` takes several `Set-Cookie` values joined with `\n`. To tell whether
+  the session ID changed, compare rows of the `sessions` table, not cookie values: an encrypted cookie differs in every
+  answer. Counter-prove on the release without the fix (checked against laravel-rust 0.7.0, laravel-rust-session 0.2.0).
 - **Wait until the last message is in the page before measuring where a list stands.** Broadcasts go through the queue,
   and with one worker and several scenes they come seconds late. Log how long each took, so that a slow queue isn't
   taken for a scroll bug.
 - **Wait until the toasts of your own setup are gone** before checking an action's toast. A setup request sent with
-  `fetch` leaves its flash in the session, the next page shows it, and the check passes on the wrong one.
+  `fetch` leaves its flash in the session, the next page shows it, and the check passes on the wrong one. A toast that
+  goes missing now and then while the change is saved is no flake (`laravel-rust-backend` §10): assert the stored state
+  apart from the toast.
 - **On a phone, look for a menu's links inside the open sheet** (`[role=dialog]`). The page behind it holds links to the
   same address that count as visible and can't be tapped.
 - **Headless Chrome refuses the wake lock** (`NotAllowedError`), whatever the app does. Check what the app decides, the
@@ -1327,11 +1344,25 @@ Tests are not enough; look at the running app. What makes an E2E check count:
   confirmation and, without a terminal, prints "Command cancelled." — use `migrate --force`. Replacing the binary of
   a running container fails with "Text file busy": stop it, copy, start. Query counts of one request without the
   DevTools bar: `ALTER DATABASE <db> SET log_statement = 'all'` on the throwaway Postgres, restart the app (new
-  connections), send the request, count the `statement:`/`execute` lines since its timestamp, then `RESET`.
+  connections), send the request, count the `statement:`/`execute` lines since its timestamp, then `RESET`. Set
+  `DEVTOOLS_ENABLED=false` for browser tests: with the bar on, confirming the password sent people back to the sign-in
+  page, most likely through the bar's requests with the old session ID.
 
 - **Runs that share one saved session steal each other's one-time messages.** A token is created, but the dialog that
   shows it once never appears, and only while another scene runs: flashed data goes to whichever request of the
-  session comes next. Run scenes in parallel only with their own accounts or sign-ins.
+  session comes next. Run scenes in parallel only with their own accounts or sign-ins. Two pages of one session refused
+  at the same moment: only one shows the field errors, the other reads as saved and loses its input (8 of 24, with
+  `laravel-rust-session` too, since both write `inertia.errors`). Give each page its own session, or submit one after
+  the other.
+- **Over HTTPS the auth cookies have other names.** The session and "stay signed in" cookies carry the `__Host-` prefix
+  there (`__Host-authentication_remember`), over plain HTTP they don't. Filtered by the bare name, none is kept on a
+  real server, and "the remembered browser is signed out" passes for the wrong reason. To test the remember cookie
+  alone, clear every other cookie and show first that it signs in by itself; after a revocation present its last valid
+  copy (laravel-rust-authentication 0.23).
+- **A scene that signs the same account in again and again ends up at `/login`.** The sign-in throttle (per account 5 a
+  minute from one client, 20 an hour) refuses in some 12 ms, where a checked password takes 200 ms. Count a scene's
+  sign-ins before repeating it, and on a throwaway stack delete the `rate_limit` rows of the cache between runs; never
+  raise the limit for the test.
 - **Expected words don't find an untranslated one.** A check that looks for the German words it expects stays green
   while another label on the page is English. Compare the whole list of labels, or read the page's full text in each
   language.
@@ -1358,7 +1389,9 @@ Tests are not enough; look at the running app. What makes an E2E check count:
   none inside. Never retry a blank page silently; without that log line it may be a real bug.
 - **Build the program for the browser after the tests.** `cargo test` builds the binary too, with the dev-dependencies'
   `testing` feature, into the same place: HTTP calls are then faked and broadcasts go nowhere, and the check blames the
-  app. Run `cargo build` last, or give the check a build directory of its own.
+  app. Run `cargo build` last, or give the check a build directory of its own. Then make sure the browser meets that
+  program: `strings -a <program> | grep -c '<a text only the new state has>'`; a search for "the" binary took an old
+  release once, and every scene was green.
 - **Social login without a real provider.** Feature tests use `social::fake()`; its user has no claims unless
   `.raw(json!({ "tid": … }))` gives them, and it doesn't check the session's `state`. In the browser let `GITHUB_URL`
   point to a small stand-in that checks the PKCE verifier, so the real redirect, exchange and callback run
@@ -1459,7 +1492,8 @@ No real devices or accounts: Playwright (`playwright-core` with `/usr/bin/chromi
 - [ ] A package's `i18n.ts` tested with flat and grouped shared texts, the old file as counter-proof.
 - [ ] Every negative check has a positive control in the same capture, and errors are asserted by their reason.
 - [ ] Translations tested over the declared labels (packages' and constants included) in `lang/`, not by a source scan.
-- [ ] A mutation's red is the assertion meant (the panic's line).
+- [ ] A mutation's red is the assertion meant (the panic's line), and its log shows `Compiling <crate>` (§1).
+- [ ] Two steps with the same effect: the state asserted after each, a counter-proof per place (§1).
 - [ ] Phone checks measure `scrollWidth` at 1170×2532 and 360 px against the old page; each part of a layout fix has
       its own counter-proof.
 - [ ] A back-off or retry delay tested while new work keeps arriving; the reset after success counter-proofed by

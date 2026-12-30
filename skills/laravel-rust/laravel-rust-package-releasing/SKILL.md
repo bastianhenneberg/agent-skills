@@ -418,6 +418,13 @@ Run it with `--all-features` in the unpacked `.crate` (§2).
   answers on the old and the newest version (crates.io may have several newer ones than the pull request names),
   check that the refusal comes before any authorization or lookup and tells nothing, and test the new answer with a
   counter-proof on a lock with the old version (laravel-rust 0.3.0, mcp-access 0.10.1).
+- **A security raise of a dev dependency (vite-plus) needs no release** when it is in `devDependencies` and
+  `package.json` is not in the crate's `include`: raise it on main, leave the version alone. Take the fixed version from
+  **every** advisory, not from the one you were told about: `npm audit` counts packages, and "1 high" was one package
+  with five, four fixed in 1.11.1 and the fifth only in 1.12.0
+  (`npm audit --json | jq -r '.vulnerabilities[].via[] | objects | "\(.url) \(.range)"'`). Raise the core alias with it
+  (`laravel-rust-inertia` §5), in `overrides` too; then only vite-plus's tree may move in the lock, and the count of
+  `"libc"` stays. Check every repository that has it, those released by git tag too.
 - `CHANGELOG.md` in the Keep a Changelog format: one section per version with its date, `Added` / `Changed` /
   `Fixed` / `Removed`; a breaking change says what an app does about it. The first release says where the package
   comes from (it grew inside an application, or the crate it was taken over from).
@@ -640,7 +647,9 @@ Everything else (layout, lints, README outline, CHANGELOG, semver, reviews) is a
   clones with no such config in any parent folder, two of them, and compare.
 - A `[[patch.unused]]` entry left in `Cargo.lock` by such a patch → `cargo deny` fails, though every test is green.
   Before the release commit run `cargo update -w` without the patch, and `grep -c 'patch.unused' Cargo.lock` must print
-  0.
+  0. The same entry means a patch never took effect: one whose version doesn't meet the requirement in `Cargo.toml`
+  (`"0.1.0"` with a patched 0.2.0) builds the published crate, with only a warning, and a comparison compares it with
+  itself. Raise the requirement, then check the crate's `source` in `Cargo.lock`.
 - A public handler (`roles::edit`) that gains an extractor in a patch, `Request` for something the page now shows →
   a router takes any arity, so apps that mount the package's routes notice nothing, but an app that calls the handler
   itself no longer compiles: that is a break, as the CHANGELOG already calls it for other handlers. `cargo

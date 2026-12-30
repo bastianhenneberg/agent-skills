@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-backend
-description: Backend patterns and traps for Laravel for Rust apps beyond the starter skills — i64 ids, one action per operation shared by handler, console and MCP, stale models after query updates, transactions and row locks (rules across rows, get-or-create in someone else's transaction, retried transactions and what the request remembers, saves that start from the locked row, MySQL snapshots, index-only locks and lock paths, writes repeated after a lost connection), unique checks, migrations that move or rename data, enum columns with unknown values, input structs (left-out fields, format rules, times from input that overflow, unknown enum values), runtime module switches as typed feature flags, per-user and per-mail language with laravel-rust-localization (cookies, plurals, field labels, background tasks), mail and job timeouts, the context per database, errors whose headers exist only after the response boundary, console commands, WebSockets, and error pages rendered after all middleware. Use when writing handlers, actions, models, migrations, input structs, feature flags, localization, mail, jobs, console commands or fallback routes.
+description: Backend patterns and traps for Laravel for Rust apps beyond the starter skills — i64 ids, one action per operation shared by handler, console and MCP, stale models after query updates, transactions and row locks (rules across rows, get-or-create in someone else's transaction, retried transactions and what the request remembers, saves that start from the locked row, MySQL snapshots, index-only locks and lock paths, writes repeated after a lost connection), unique checks, migrations that move or rename data, enum columns with unknown values, input structs (left-out fields, format rules, times from input that overflow, unknown enum values), runtime module switches as typed feature flags, per-user and per-mail language with laravel-rust-localization (cookies, plurals, field labels, background tasks), mail and job timeouts, the context per database, errors whose headers exist only after the response boundary, console commands, WebSockets, error pages rendered after all middleware, queued jobs across a release, and sessions of overlapping requests (laravel-rust-session). Use when writing handlers, actions, models, migrations, input structs, feature flags, localization, mail, jobs, console commands or fallback routes.
 ---
 
 # Laravel Rust: backend patterns and traps
@@ -263,6 +263,13 @@ update!(user { name, is_active }).await?;
   replaced by the value from before the lock. That race covers only the time from request to lock; the time the form
   stood open needs a browser test that changes the row after the form has opened.
 
+**A late answer needs more than a lock.** Symptom: a webhook's `410 Gone` clears an address someone changed while the
+event was on its way. Cause: `FOR UPDATE` orders only changes that overlap; an answer that comes after the save reads
+the new address and clears that. Rule: the job carries what its answer refers to (the address, never the secret), and
+under the lock the row changes only while it still holds that value; keep accepting jobs already queued without it.
+Test both: the save still holding the row, and the save long finished; counter-prove without the lock and without the
+comparison (laravel-rust 0.7.0).
+
 **Switches in `laravel::feature` have no row to lock before the first one is stored, and are memoized too.** Two changes
 at once then both log the same "before". Write a flag that means nothing first: its row is the lock everybody waits for,
 and only then read the switches, for the first time in this request:
@@ -286,6 +293,11 @@ locks until the commit, against a deletion that reaches the same rows another wa
   MariaDB.
 - A clean-up that got safer may still be the right trade: there the old one failed itself on Postgres. Say what got
   worse, and by how much.
+- **A single statement deadlocks too** on MySQL and MariaDB: an `UPDATE` or `DELETE` by primary key locks the row, then
+  its secondary index entries; a clean-up that deletes by an indexed column takes them the other way round. Symptom:
+  rare `500`s under load. `transaction_with_attempts` covers only what runs inside it, so give **every** write path the
+  same retry, inserts and deletes included, and retry only on `ErrorKind::Deadlock` (a session driver whose saves
+  already retried still failed 9 of 438 on MariaDB in the statement that only renews; with every path 0 of 140 400).
 
 **Get-or-create inside a transaction you don't own: lock one row that is always there** (checked on 0.3.0, Postgres
 17, MySQL 8.4, MariaDB 11.8, SQLite). Symptom: opening "the" conversation of a pair or "the" channel of a project
@@ -564,6 +576,15 @@ page are far below it.
 
 A time handed in by a caller can be finer than the column keeps. Cut it to the connection's `time_precision` before
 you write and return it, or the broadcast and the answer differ from what a later read gives (laravel-rust 0.5.0).
+
+### 3.9 One unreadable `Encrypted` column fails the whole list
+
+Loading a model decrypts its `Encrypted` columns, and a value no key reads (after a key change, a damaged row) fails
+the whole query: a job or page that lists many rows stops for all of them. Where a list doesn't need the secret, read
+only its columns, `db::table("providers").select((Provider::id, Provider::webhook_url))` or `pluck`
+(models have no `select` in 0.7.0), and load the model where one row is handled. Look at every new `.get()` of such a
+model. Test: make one row unreadable by SQL, the others must still work; green CI can't show it, every secret there is
+readable (laravel-rust 0.7.0).
 
 ## 4. Input
 
@@ -1258,6 +1279,56 @@ and the loser's "remove my file, someone else was first" removes the winner's.
 - Test it: `tokio::join!(app.job(job.clone()), app.job(job))` with inputs of a few MB, then read the result back.
   (laravel-rust 0.4.0.)
 
+### 6.9 Queued jobs cross a release
+
+- **A rollback can drop waiting jobs without a trace.** When the new release changes what a job's payload means, the old
+  code may read the new value as "nothing to do" and return `Ok`: not run, not in `failed_jobs`. Before rolling back,
+  check that none of these jobs wait, or let them drain. Prove it by queueing a job with the new build and running it
+  with the old one.
+- **A migration dispatches no job of a new kind.** Migrations run before the worker restarts, so the old worker takes
+  the job and doesn't know it (laravel-rust 0.7.0).
+
+## 10. Sessions: requests that overlap
+
+The framework reads a session when a request starts and writes all of it back when it ends, unchanged too. A request
+that overlaps a save, such as `POST /broadcasting/auth` right after the page loads, polling or a part loaded later,
+puts the session back as it was: the toast is gone (35 of 900 saves in one app), and so are field errors or a token
+shown once. It isn't consumed, so it is no flake and nothing to work around in a handler. Upstream closed the report as
+not planned; PHP Laravel answers it with `Route::block()`, a lock per session.
+
+`laravel-rust-session` replaces the `database` driver (the only one it handles), one line, no migration:
+
+```rust
+Application::configure()
+    .with_providers(|providers| {
+        providers.add(laravel_rust_session::SessionServiceProvider);
+    })
+```
+- A request that changed nothing only keeps the session alive; changes of overlapping requests are merged per name at
+  the top of the session, and `inertia.flash_data`/`inertia.errors` one level deeper.
+- A message for the next page waits for a page: a background request without one doesn't use it up.
+- An ended session stays ended, and signing out ends everything it held, also with the ID kept (`session.flush()`,
+  `forget("_auth")`). A late answer after a new ID goes without the session and `XSRF-TOKEN` cookies.
+- **Limits:** two changes of the same name still keep the later one (two refusals at once: one page loses its
+  errors); names below one name count together (`cart.items`, `cart.coupon`); the replaced ID is remembered for a minute
+  in the default cache only; a secret flashed for one page waits in the row, so set `SESSION_ENCRYPT=true`.
+- No statement more than the framework's driver, unless two changes meet (two) or an unchanged session finds no row
+  to renew (one).
+
+**Testing it** (sessions in the database, `laravel-rust-testing` §6):
+- **Force the order of two requests.** Both read the same tables on the way in, so one lock would hold both. Let the
+  save wait for a row only it changes (`SELECT … FOR UPDATE` in a second connection), lock in `ACCESS EXCLUSIVE` a table
+  the other request reads, start it, let the row go, and unlock the table once the save has answered. A late body
+  doesn't hold `/broadcasting/auth`, which reads the body before the session: hold it at a table its channel callback
+  reads, and check its status (still signed in = it had read the session). Broadcasting must be `reverb`: with `log` or
+  `discard` it answers 403 before the callback. The same scene must lose the message on the framework's driver.
+- **Nothing between the act and the check.** A session row put back proves nothing once the other browser sent a
+  request: every answer gives it a new cookie. Keep it idle while its row is gone; control: put the row back without
+  the change, and it must still be signed in. A late answer must really be the last: hold it until the reload is
+  answered too. Test signing out beside another request in both orders, and look for any value, not only messages.
+
+Checked with laravel-rust 0.7.0 and laravel-rust-session 0.2.0 on all four databases.
+
 ## Review checklist
 
 - [ ] Reads like Laravel: domain names, short steps, framework forms, no single-use abstraction.
@@ -1265,6 +1336,10 @@ and the loser's "remove my file, someone else was first" removes the winner's.
 - [ ] Every operation in one action used by all callers; no second way left behind.
 - [ ] A job that may run twice at once writes files only under per-attempt names, or holds a lock per owner for the whole run; proven with two copies joined in one test.
 - [ ] No starter example code left running.
+- [ ] Sessions in the database with `laravel-rust-session` where requests of one session overlap (§10); every write
+      path retries a deadlock (§3.3).
+- [ ] A late answer changes the row only while it still holds the value the job carried (§3.3); lists of models with
+      `Encrypted` columns read only the columns they need (§3.9).
 - [ ] Models reloaded or updated after query updates; write conditions in `WHERE`.
 - [ ] Unique violations map to field errors; indexes in the migration; migrations safe on fresh and old schemas.
 - [ ] Every foreign key someone filters on or cascades from has an index of its own or as the first column of

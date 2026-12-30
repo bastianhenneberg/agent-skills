@@ -11,7 +11,8 @@ the framework skill `inertia-frontend` and `<docs>/inertia.md`.
 ## 1. Toasts: every change answers with one
 
 Product rule: every action that changes something answers with a toast (shadcn Sonner), in every supported language;
-validation errors stay on the field in addition.
+validation errors stay on the field in addition. A toast that goes missing now and then, though the change was saved,
+is the framework's session write-back racing a background request: `laravel-rust-backend` §10.
 
 ### 1.1 Flash only where Inertia's middleware has run
 
@@ -509,8 +510,10 @@ Four ways a form that sends only changes (§3.3) still writes back what somebody
   `value.replace(/\r\n?/g, '\n')` for a textarea. Test a value with `\r\n`, leave it alone, change another field: only
   that one is sent (happy-dom is no judge here, `laravel-rust-testing` §8).
 - **Per record.** After "create" redirects to the edit page of the same component, Inertia can keep the component's
-  state, and the new record is compared with the empty form. Give the form `key={action}`. After a save that stays on
-  the page mount it anew too, or changing a value back is taken for "unchanged". Test: `rerender` from the empty record
+  state, and the new record is compared with the empty form. Give the form `key={action}`, or let `<Form>` keep its
+  state only on a refusal: `options={{ preserveState: 'errors' }}`. After a save that stays on the page mount it anew
+  too, or changing a value back is taken for "unchanged". Check create → redirect → edit once in a browser.
+  Test: `rerender` from the empty record
   to the created one shows no notice, and saving sends `{}`.
 - **A list with what was shown.** Two people each add a role: the second one's full list takes the first one's away.
   Send `roles` with `roles_seen` (the opened list), and let the server apply what was added and removed.
@@ -577,6 +580,10 @@ tie-breaker.
   chunks (8.4 merged the entry's 20 static imports into 2 files of the same size): compare the initial load — the
   entry plus everything it imports statically, from `manifest.json` — not the file count, and check that every page
   is still its own dynamically imported chunk.
+- **After a change of the build tool, check the dev server in a browser.** That its ports answer 200 says little. Open
+  a page, count the resources from port 5173, append a rule to `resources/css/app.css`, wait until the page shows it,
+  and check that a marker set on `window` is still there: then it came without a reload. Restore the file (vite-plus
+  1.12).
 
 ## 6. Components
 

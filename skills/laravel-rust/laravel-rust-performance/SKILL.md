@@ -137,6 +137,12 @@ rows stay out. Prove the test by putting the list back and watching it fail.
   `statement_cache_capacity=0`), not `statement:` (laravel-rust 0.3.0; 0.2 showed `sqlx_s_N`).
   Grep `-E "LOG:  (execute|statement)"`, and only on a database you own (`ALTER DATABASE … SET log_statement='all'`,
   reset afterwards).
+- **A change's query cost comes from a diff, not from totals.** Log every statement (`log_statement=all`,
+  `log_line_prefix='%a '`, an `application_name` per release in `DATABASE_URL`), mark each step with `SELECT 'MARK-…'`,
+  run the steps several times and take the last run: a first one carries warm-ups per process and the session clean-up
+  lottery (`delete from sessions where last_activity < $1`) in arbitrary requests. Strip the prepared statements' names
+  and `diff` both releases' lists per step; what remains is the change. Clear the throttle keys between runs, or
+  repeated sign-ins hit the limit and look like a fault of the change (laravel-rust 0.7.0).
 - **Index decisions:** `EXPLAIN (ANALYZE, BUFFERS)` the framework's real query on a throwaway database
   (`CREATE DATABASE <name>`, drop it afterwards) with a realistic shape of data, before and after.
 - **Does every query of every page have an index? Prove it in one run.** With few test rows Postgres seq-scans even

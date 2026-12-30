@@ -1,6 +1,6 @@
 ---
 name: laravel-rust-security
-description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, lockout, credential stuffing), second-factor and recovery-code storage, one check per path (side paths, field listeners, security stamps, ending sessions and remembered browsers, one lock order, the log in the change's transaction, listeners that must not decide whether a guess counts, rights the framework reads from a missing value, its own second factor beside yours, session checks on `api` routes), untrusted request data (host/IP fallbacks, values that follow the host, on-demand certificate gates, derived database connections, DNS answers), tenant and provisioning database roles, child process environments and restoring a dump as the app's role, routes hidden like an unknown path, secrets in logs, `Debug` and error texts, translations every guest can read, constant-time comparison, code a package generates, admin/MCP tools that change accounts, agents that call without a token, MCP endpoints for signed callers, look-alike names, uploads, downloads of personal data, security headers and a strict nonce CSP, passkeys, Reverb channels, social login (Google, GitHub, Microsoft). Use when building or reviewing sign-in, social login, registration, reset, 2FA, rate limits, access gates, API tokens and OAuth grants, account-changing admin or MCP tools, tenant provisioning, response headers/CSP, real-time channels, or anything that logs request or mail data.
+description: Security traps in Laravel for Rust apps that the framework docs and starter skills don't warn about — rate limits (GCRA, parallel bypass, lockout, credential stuffing), second-factor and recovery-code storage, one check per path (side paths, field listeners, security stamps, ending sessions and remembered browsers, one lock order, the log in the change's transaction, listeners that must not decide whether a guess counts, rights the framework reads from a missing value, its own second factor beside yours, session checks on `api` routes, switching an account off and on), untrusted request data (host/IP fallbacks, values that follow the host, on-demand certificate gates, derived database connections, DNS answers), tenant and provisioning database roles, child process environments and restoring a dump as the app's role, routes hidden like an unknown path, secrets in logs, `Debug` and error texts, translations every guest can read, constant-time comparison, code a package generates, admin/MCP tools that change accounts, agents that call without a token, MCP endpoints for signed callers, look-alike names, uploads, downloads of personal data, security headers and a strict nonce CSP, passkeys, Reverb channels, social login (Google, GitHub, Microsoft). Use when building or reviewing sign-in, social login, registration, reset, 2FA, rate limits, access gates, API tokens and OAuth grants, account-changing admin or MCP tools, tenant provisioning, response headers/CSP, real-time channels, or anything that logs request or mail data.
 ---
 
 # Laravel Rust: security traps
@@ -249,6 +249,10 @@ ends someone's sessions — a console command (also `--all`), an admin action, t
 stolen cookie — deletes the remembered rows as well, in the same transaction and in the crate's lock order (§7.4).
 Test it with a remembered browser: after the command, its next request lands at the sign-in page.
 
+**Signing out without a new session ID ends everything the session held.** `session.flush()` and `forget("_auth")` keep
+the ID, unlike `auth.logout()` and `invalidate()`; with a driver that merges overlapping requests, what another request
+stored meanwhile (a token shown once) must not stay for whoever signs in next (`laravel-rust-backend` §10).
+
 ### 3.6 Who a request is belongs to the request, not to its context
 
 **Symptom:** an API-token package noted the request's token as `context::add("api_token_id", id)` and answered
@@ -286,7 +290,8 @@ password change).
 **Rule:**
 - Keep one timestamp per account, `credentials_changed_at`, written in the **core** of the app (no `cfg`) by
   listeners for every event that should end access: new password (reset and change), a second factor reset by an
-  admin, sessions ended by an admin or the console. Not for the person's own e-mail change or own 2FA setup.
+  admin, sessions ended by an admin or the console, an account switched off or on (§3.12). Not for the person's own
+  e-mail change or own 2FA setup.
 - Check it whenever a token is **read**: the token guard refuses a token whose `created_at < stamp`; the OAuth
   refresh and code exchange refuse a grant/code given before it (`invalid_grant`, revoke the grant with its own
   reason). laravel-rust-api-tokens 0.5.1 asks the holder through `HasApiTokens::tokens_valid_since()` (default
@@ -414,6 +419,33 @@ if self.group == RouteGroup::Api && request.session().is_err() {
 **Test** on an `api` route with the session's cookie: too old, locked, second factor missing; next to them a good
 session that passes, and a request with a token that passes and costs no query more than before (count them).
 Counter-proof: the `api` line taken out (laravel-rust 0.7.0, laravel-rust-authentication 0.22).
+
+### 3.12 Switching an account off ends its access, and so does switching it on
+
+**Symptom:** an account is switched off and later on again, and an old session, a remembered browser, an open reset or
+sign-in link, an API token or a connected agent works again. **Cause:** an `is_active` check only refuses while the
+account is off. **Rule:** in the transaction that changes `is_active`, in both directions (accounts switched off by an
+older version, or directly in the database, still hold everything):
+
+```rust
+db::transaction(async |_| { // only when `is_active` changes: a save that leaves it alone ends nothing
+    update!(user { is_active, credentials_changed_at: laravel::now() }).await?; // the stamp of §3.7
+    laravel_rust_authentication::revoke_everything(&user).await?; // sessions, remembered browsers, links
+    user.revoke_tokens().await?; // API tokens; OAuth grants end through `TokensRevoked`
+    Ok(())
+})
+```
+- Drop a pending address change too; for holders that sign in with client credentials remove their OAuth clients.
+- Only the stamp stops an authorization code given just before: revoking tokens leaves unused codes, and once the
+  account is on again within the code's lifetime it is exchanged for a new grant.
+- Whatever creates a token checks `is_active` on the locked row, or a request already running leaves one behind.
+- Sessions are found only with `SESSION_DRIVER=database` (§3.5).
+
+**Test** right after switching off, on the database: no row in `sessions`, `api_tokens`, the grants; then switch on and
+expect the old cookie, the remembered browser and the token to be refused. Fetch a code, switch off and on, and expect
+`400 invalid_grant` for the exchange. Counter-prove each path on its own (browser, MCP, console; off and on): switching
+on revokes too and hides a switch-off that ends nothing (`laravel-rust-testing` §1). Checked with laravel-rust 0.7,
+laravel-rust-authentication 0.23, laravel-rust-api-tokens 0.11, laravel-rust-oauth 0.14.
 
 ## 4. Request data you can't trust
 
@@ -1791,7 +1823,8 @@ only `select_account`, so freshness can't be proven there: where it matters, ask
 - Accounts made through a provider have no password. Unlinking and removing a passkey ask "is there another way in?"
   **under the lock** on the account; without it two removals at once each still see the other way. Switching a provider
   off can't ask everybody: keep "forgot password" or a link to a first password as the way back. Unlinking ends the
-  other sessions and remembered browsers, as with a passkey (§10).
+  other sessions and remembered browsers, as with a passkey (§10), and the account's tokens and agents
+  (`IdentityUnlinked`).
 - Switching a provider on, or trusting it to replace the second factor, is a loosening: only a person who just confirmed
   it is them, with an entry in the log. An MCP token may switch a provider **off**, never on. Test both directions with
   the same token; counter-proof without the rule.
@@ -1834,6 +1867,8 @@ only `select_account`, so freshness can't be proven there: where it matters, ask
 - [ ] A second factor of the framework beside your own sign-in: refused at boot and again at every sign-in; the message
       and the guide move the accounts first (§3.10).
 - [ ] Session checks run on `api` too, do nothing without a session, answer `403` as JSON (§3.11).
+- [ ] Switching an account off **and on** ends sessions, remembered browsers, links, tokens, agents and open codes in
+      its transaction, asserted after each step (§3.12).
 - [ ] One shared function reads a host; it gets the host as the request named it; a table of spellings tests it (§4.1f).
 - [ ] No access decision on `host()`/`ip()` fallbacks; an anti-rebinding host check runs in every environment; trusted proxies per installation from the environment, no
       private /12 or /8; no `Redirect::back()` outside CSRF-protected writes.
